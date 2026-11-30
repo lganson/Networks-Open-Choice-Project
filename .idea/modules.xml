@@ -3,6 +3,7 @@
   <component name="ProjectModuleManager">
     <modules>
       <module fileurl="file://$PROJECT_DIR$/.idea/Networks-Open-Choice-Project.iml" filepath="$PROJECT_DIR$/.idea/Networks-Open-Choice-Project.iml" />
+      <module fileurl="file://$PROJECT_DIR$/rdt/rdt.iml" filepath="$PROJECT_DIR$/rdt/rdt.iml" />
     </modules>
   </component>
 </project>
