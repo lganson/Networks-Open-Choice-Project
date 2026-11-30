@@ -31,7 +31,7 @@ public class Packet {
     private final long checksum; // CRC32 (stored as 64-bit long)
     private final byte[] payload;
 
-    private Packet(Type type, int seqNum, int ackNum, long checksum, byte[] payload) {
+    public Packet(Type type, int seqNum, int ackNum, long checksum, byte[] payload) {
         this.type = type;
         this.seqNum = seqNum;
         this.ackNum = ackNum;
@@ -61,9 +61,8 @@ public class Packet {
         long checksum = computeChecksum(Type.FIN, seqNum, 0, new byte[0]);
         return new Packet(Type.FIN, seqNum, 0, checksum, new byte[0]);
     }
-    //endregion
 
-    // Serialize packet to byte array for sending over Socket or Simulator
+    // Serialize packet to byte array
     public byte[] toBytes() {
         ByteBuffer buffer = ByteBuffer.allocate(HEADER_SIZE + payload.length);
         buffer.put(type.getCode());
@@ -86,7 +85,7 @@ public class Packet {
 
         ByteBuffer buffer = ByteBuffer.wrap(raw, 0, length);
         Type type = Type.fromCode(buffer.get());
-        buffer.get(); // skip reserved byte
+        buffer.get(); // skip reserved
         int payloadLen = buffer.getShort() & 0xFFFF;
         int seqNum = buffer.getInt();
         int ackNum = buffer.getInt();
@@ -106,7 +105,7 @@ public class Packet {
         return computed == this.checksum;
     }
 
-    private static long computeChecksum(Type type, int seqNum, int ackNum, byte[] payload) {
+    public static long computeChecksum(Type type, int seqNum, int ackNum, byte[] payload) {
         CRC32 crc = new CRC32();
 
         // Put header fields into a 9 byte buffer (1 byte type + 4 bytes seq + 4 bytes ack)
