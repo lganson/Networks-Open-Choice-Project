@@ -1,3 +1,7 @@
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -22,6 +26,7 @@ public class AdaptiveClientTest {
 
         testSimulatedDynamicSwitching();
         testRealUdpLoopback();
+        testTcpBaselineLoopback();
 
         System.out.println("\n=========================================================");
         System.out.println("         ALL ADAPTIVE CLIENT TESTS PASSED!               ");
@@ -142,6 +147,50 @@ public class AdaptiveClientTest {
                     report.totalBytes(), report.totalDurationMs(), report.overallThroughputKBps(),
                     result.segmentProtocols());
             System.out.println("  [PASS] Real UDP transfer succeeded!");
+        }
+    }
+
+    private static void testTcpBaselineLoopback() throws Exception {
+        System.out.println("\n--- Test 3: OS TCP Baseline Loopback (TcpBaselineTransfer) ---");
+        Path tempDir = Files.createTempDirectory("rdt_tcp_test");
+        Path srcFile = tempDir.resolve("tcp_sample.bin");
+        Path outDir = tempDir.resolve("out");
+        byte[] data = generatePayload(128 * 1024);
+        Files.write(srcFile, data);
+
+        try (ServerSocket server = new ServerSocket(0)) {
+            int port = server.getLocalPort();
+            AtomicReference<TcpBaselineTransfer.Result> recvRef = new AtomicReference<>();
+            AtomicReference<Exception> errRef = new AtomicReference<>();
+            Thread t = new Thread(() -> {
+                try {
+                    Socket sock = server.accept();
+                    recvRef.set(TcpBaselineTransfer.receiveSingle(sock, outDir, null, null));
+                } catch (Exception e) {
+                    errRef.set(e);
+                }
+            });
+            t.start();
+
+            TcpBaselineTransfer.Result sendRes = TcpBaselineTransfer.sendFile("127.0.0.1", port, srcFile, null, null);
+            t.join(5000);
+            if (errRef.get() != null) {
+                throw errRef.get();
+            }
+
+            TcpBaselineTransfer.Result recvRes = recvRef.get();
+            assert recvRes != null && recvRes.integrityPassed() : "TCP receive integrity failed";
+            assert sendRes.integrityPassed() : "TCP send ACK failed";
+            assert Arrays.equals(data, Files.readAllBytes(recvRes.savedFile())) : "TCP file bytes mismatch";
+            System.out.printf("  TCP Loopback Complete: %d bytes in %d ms (%.2f KB/s) | Integrity: PASS%n",
+                    sendRes.totalBytes(), sendRes.durationMs(), sendRes.throughputKBps());
+            System.out.println("  [PASS] TCP baseline transfer succeeded!");
+        } finally {
+            Files.walk(tempDir)
+                    .sorted((a, b) -> b.compareTo(a))
+                    .forEach(p -> {
+                        try { Files.deleteIfExists(p); } catch (Exception ignored) {}
+                    });
         }
     }
 
