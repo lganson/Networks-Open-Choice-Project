@@ -491,15 +491,19 @@ public class FileTransferUI extends JFrame {
                     AdaptiveTransferReceiver.Result result = receiver.receiveToDirectory(outDir);
 
                     Path outFile = result.savedFile() != null ? result.savedFile() : outDir.resolve(result.fileName());
-                    updateProgressBar(receiveProgressBar, 100, String.format("RDT Complete: %s (%s)",
-                            RdtUtils.formatBytes(result.totalBytes()), result.integrityPassed() ? "SHA-256 PASS" : "SHA-256 FAIL"));
-                    appendLog(String.format("[RDT Complete] Saved '%s' (%d bytes) from %s:%d | Segments: %d | SHA-256: %s (%s)",
-                            outFile.toAbsolutePath(), result.totalBytes(),
+                    updateProgressBar(receiveProgressBar, 100, String.format("RDT Complete: %s in %d ms (%.1f KB/s | %s)",
+                            RdtUtils.formatBytes(result.totalBytes()), result.durationMs(), result.throughputKBps(),
+                            result.integrityPassed() ? "PASS" : "FAIL"));
+                    appendLog(String.format("[RDT Complete] Saved '%s' (%d bytes) in %d ms (%.2f KB/s) from %s:%d | Segments: %d | Protocols: %s | SHA-256: %s (%s)",
+                            outFile.toAbsolutePath(), result.totalBytes(), result.durationMs(), result.throughputKBps(),
                             layer.getDestinationAddress(), layer.getDestinationPort(),
                             result.segmentProtocols().size(),
+                            new LinkedHashSet<>(result.segmentProtocols()),
                             result.integrityPassed() ? "PASS" : "FAIL",
                             result.actualSha256()));
-                    setStatus("Received RDT " + outFile.getFileName() + " (" + (result.integrityPassed() ? "PASS" : "FAIL") + ") — still listening");
+                    setStatus(String.format("Received RDT %s in %d ms (%.1f KB/s, %s) — still listening",
+                            outFile.getFileName(), result.durationMs(), result.throughputKBps(),
+                            result.integrityPassed() ? "PASS" : "FAIL"));
                 }
             } catch (Exception ex) {
                 if (stopRequested) {

@@ -53,6 +53,7 @@ public class FileTransferClient {
 
             System.out.println("\n=== Receive Complete ===");
             System.out.printf("Saved File:       %s (%d bytes)%n", outFile.toAbsolutePath(), result.totalBytes());
+            System.out.printf("Duration:         %d ms (%.2f KB/s)%n", result.durationMs(), result.throughputKBps());
             System.out.printf("Peer:             %s:%d%n", layer.getDestinationAddress(), layer.getDestinationPort());
             System.out.printf("Segments:         %d%n", result.segmentProtocols().size());
             System.out.printf("SHA-256 Match:    %s (%s)%n",

@@ -26,6 +26,8 @@ public class AdaptiveTransferReceiver {
             String fileName,
             byte[] data,
             long totalBytes,
+            long durationMs,
+            double throughputKBps,
             Path savedFile,
             String expectedSha256,
             String actualSha256,
@@ -102,6 +104,7 @@ public class AdaptiveTransferReceiver {
         List<RdtProtocol> protocolsUsed = new ArrayList<>();
         Set<Integer> handledCtrlSeqs = new HashSet<>();
         RdtProtocol lastProtocol = null;
+        long transferStartMs = 0L;
 
         completedSegmentBytes = 0;
         expectedTotalBytes = 0;
@@ -165,6 +168,7 @@ public class AdaptiveTransferReceiver {
 
                 String cmd = new String(pkt.getPayload(), StandardCharsets.UTF_8);
                 if (cmd.startsWith("FILE:")) {
+                    transferStartMs = System.currentTimeMillis();
                     String[] parts = cmd.split(":", 4);
                     fileName = parts[1];
                     expectedTotalBytes = parts.length >= 3 ? Long.parseLong(parts[2]) : 0;
@@ -231,8 +235,11 @@ public class AdaptiveTransferReceiver {
             byte[] data = (memoryOut != null) ? memoryOut.toByteArray() : new byte[0];
             String actualSha256 = digestToHex(shaDigest.digest());
             boolean ok = expectedSha256.isEmpty() || expectedSha256.equals(actualSha256);
+            long durationMs = transferStartMs > 0 ? Math.max(1, System.currentTimeMillis() - transferStartMs) : 0;
+            double throughputKBps = durationMs > 0 ? (completedSegmentBytes / 1024.0) / (durationMs / 1000.0) : 0.0;
 
-            return new Result(fileName, data, completedSegmentBytes, savedFile, expectedSha256, actualSha256, ok, protocolsUsed);
+            return new Result(fileName, data, completedSegmentBytes, durationMs, throughputKBps,
+                    savedFile, expectedSha256, actualSha256, ok, protocolsUsed);
         } finally {
             activeSegmentStats = null;
             if (fileOut != null) {
