@@ -25,14 +25,18 @@ public class FileTransferUI extends JFrame {
     private final JTextField destPortField = new JTextField("9000", 6);
     private final JTextField sendFileField = new JTextField(28);
     private final JComboBox<String> protocolCombo = new JComboBox<>();
-    private final JSpinner segmentKbSpinner = new JSpinner(new SpinnerNumberModel(32, 4, 512, 8));
+    private final JComboBox<String> segmentSizeCombo = new JComboBox<>(new String[]{
+            "AUTO (Scales with file)", "32 KB", "256 KB", "1 MB", "4 MB"
+    });
     private final JButton sendButton = new JButton("Send File");
+    private final JProgressBar sendProgressBar = new JProgressBar(0, 100);
 
     // Receive tab controls
     private final JTextField listenPortField = new JTextField("9000", 6);
     private final JTextField outputDirField = new JTextField(Paths.get("received_files").toAbsolutePath().toString(), 28);
     private final JButton listenButton = new JButton("Start Listening");
     private final JButton stopListenButton = new JButton("Stop");
+    private final JProgressBar receiveProgressBar = new JProgressBar(0, 100);
 
     private volatile NetworkTransmissionLayer activeReceiveLayer = null;
     private volatile boolean stopRequested = false;
@@ -102,16 +106,22 @@ public class FileTransferUI extends JFrame {
         panel.add(protocolCombo, gbc);
 
         gbc.gridx = 2; gbc.fill = GridBagConstraints.NONE;
-        panel.add(new JLabel("Segment (KB):"), gbc);
+        panel.add(new JLabel("Segment Size:"), gbc);
 
         gbc.gridx = 3;
-        panel.add(segmentKbSpinner, gbc);
+        panel.add(segmentSizeCombo, gbc);
 
         // Row 3: Send button
         sendButton.setFont(sendButton.getFont().deriveFont(Font.BOLD));
         sendButton.addActionListener(e -> startSend());
         gbc.gridx = 1; gbc.gridy = 3; gbc.gridwidth = 3; gbc.anchor = GridBagConstraints.EAST;
         panel.add(sendButton, gbc);
+
+        // Row 4: Send Progress Bar
+        sendProgressBar.setStringPainted(true);
+        sendProgressBar.setString("Idle");
+        gbc.gridx = 0; gbc.gridy = 4; gbc.gridwidth = 4; gbc.fill = GridBagConstraints.HORIZONTAL; gbc.weightx = 1.0;
+        panel.add(sendProgressBar, gbc);
 
         return panel;
     }
@@ -164,6 +174,12 @@ public class FileTransferUI extends JFrame {
 
         gbc.gridx = 1; gbc.gridy = 3; gbc.gridwidth = 3; gbc.anchor = GridBagConstraints.EAST;
         panel.add(btnRow, gbc);
+
+        // Row 4: Receive Progress Bar
+        receiveProgressBar.setStringPainted(true);
+        receiveProgressBar.setString("Idle");
+        gbc.gridx = 0; gbc.gridy = 4; gbc.gridwidth = 4; gbc.fill = GridBagConstraints.HORIZONTAL; gbc.weightx = 1.0;
+        panel.add(receiveProgressBar, gbc);
 
         return panel;
     }
@@ -246,24 +262,34 @@ public class FileTransferUI extends JFrame {
 
         String selected = (String) protocolCombo.getSelectedItem();
         RdtProtocol forced = (selected == null || selected.startsWith("AUTO")) ? null : RdtProtocol.valueOf(selected);
-        int segmentBytes = ((Integer) segmentKbSpinner.getValue()) * 1024;
+        int segmentBytes = parseSegmentSizeChoice((String) segmentSizeCombo.getSelectedItem());
 
         sendButton.setEnabled(false);
+        updateProgressBar(sendProgressBar, 0, "Probing network...");
         setStatus("Sending " + filePath.getFileName() + " to " + host + ":" + port + "...");
-        appendLog(String.format("=== Starting Send: %s -> %s:%d (Mode: %s, Segment: %d KB) ===",
-                filePath.getFileName(), host, port, forced == null ? "AUTO" : forced, segmentBytes / 1024));
+        appendLog(String.format("=== Starting Send: %s (%s) -> %s:%d (Mode: %s, Segment: %s) ===",
+                filePath.getFileName(), RdtUtils.formatBytes(safeFileSize(filePath)),
+                host, port, forced == null ? "AUTO" : forced,
+                segmentBytes == 0 ? "AUTO" : RdtUtils.formatBytes(segmentBytes)));
 
         new Thread(() -> {
+            long startMs = System.currentTimeMillis();
             try (NetworkTransmissionLayer layer = new NetworkTransmissionLayer(0, host, port)) {
-                byte[] data = Files.readAllBytes(filePath);
                 AdaptiveTransferSender sender = new AdaptiveTransferSender(
                         layer, segmentBytes, forced, true, this::appendLog);
-                AdaptiveTransferSender.Report report = sender.send(filePath.getFileName().toString(), data);
+                sender.setProgressListener((done, total, protocol) -> {
+                    int pct = total > 0 ? (int) Math.min(100, Math.round((done * 100.0) / total)) : 100;
+                    updateProgressBar(sendProgressBar, pct, RdtUtils.formatProgressSummary(done, total, startMs, protocol));
+                });
+                AdaptiveTransferSender.Report report = sender.sendFile(filePath);
 
+                updateProgressBar(sendProgressBar, 100, String.format("Complete: %s in %d ms (%.1f KB/s)",
+                        RdtUtils.formatBytes(report.totalBytes()), report.totalDurationMs(), report.overallThroughputKBps()));
                 appendLog(String.format("Done! %d bytes in %d ms (%.2f KB/s) | SHA-256: %s",
                         report.totalBytes(), report.totalDurationMs(), report.overallThroughputKBps(), report.sha256Hex()));
                 setStatus("Send complete (" + report.totalDurationMs() + " ms, " + String.format("%.1f KB/s", report.overallThroughputKBps()) + ")");
             } catch (Exception ex) {
+                updateProgressBar(sendProgressBar, 0, "Failed");
                 appendLog("[ERROR] Send failed: " + ex.getMessage());
                 setStatus("Send failed: " + ex.getMessage());
             } finally {
@@ -293,26 +319,34 @@ public class FileTransferUI extends JFrame {
         stopRequested = false;
         listenButton.setEnabled(false);
         stopListenButton.setEnabled(true);
+        updateProgressBar(receiveProgressBar, 0, "Waiting for sender on port " + port + "...");
         setStatus("Listening on UDP port " + port + "...");
         appendLog("=== Listening on UDP port " + port + " (saving to " + outDir.toAbsolutePath() + ") ===");
 
         new Thread(() -> {
+            final long[] transferStartMs = {0L};
             try (NetworkTransmissionLayer layer = new NetworkTransmissionLayer(port)) {
                 activeReceiveLayer = layer;
-                AdaptiveTransferReceiver receiver = new AdaptiveTransferReceiver(layer, 100, true, this::appendLog);
-                AdaptiveTransferReceiver.Result result = receiver.receive();
+                AdaptiveTransferReceiver receiver = new AdaptiveTransferReceiver(layer, 40, true, this::appendLog);
+                receiver.setProgressListener((done, total, protocol) -> {
+                    if (transferStartMs[0] == 0L) {
+                        transferStartMs[0] = System.currentTimeMillis();
+                    }
+                    int pct = total > 0 ? (int) Math.min(100, Math.round((done * 100.0) / total)) : 0;
+                    updateProgressBar(receiveProgressBar, pct, RdtUtils.formatProgressSummary(done, total, transferStartMs[0], protocol));
+                });
+                AdaptiveTransferReceiver.Result result = receiver.receiveToDirectory(outDir);
 
-                Path safeName = Paths.get(result.fileName()).getFileName();
-                Path outFile = outDir.resolve(safeName);
-                Files.write(outFile, result.data());
-
-                appendLog(String.format("Saved '%s' (%d bytes) from %s:%d | Protocols: %s | SHA-256: %s (%s)",
-                        outFile.toAbsolutePath(), result.data().length,
+                Path outFile = result.savedFile() != null ? result.savedFile() : outDir.resolve(result.fileName());
+                updateProgressBar(receiveProgressBar, 100, String.format("Complete: %s (%s)",
+                        RdtUtils.formatBytes(result.totalBytes()), result.integrityPassed() ? "SHA-256 PASS" : "SHA-256 FAIL"));
+                appendLog(String.format("Saved '%s' (%d bytes) from %s:%d | Segments: %d | SHA-256: %s (%s)",
+                        outFile.toAbsolutePath(), result.totalBytes(),
                         layer.getDestinationAddress(), layer.getDestinationPort(),
-                        result.segmentProtocols(),
+                        result.segmentProtocols().size(),
                         result.integrityPassed() ? "PASS" : "FAIL",
                         result.actualSha256()));
-                setStatus("Received " + safeName + " (" + (result.integrityPassed() ? "SHA-256 PASS" : "SHA-256 FAIL") + ")");
+                setStatus("Received " + outFile.getFileName() + " (" + (result.integrityPassed() ? "SHA-256 PASS" : "SHA-256 FAIL") + ")");
             } catch (Exception ex) {
                 if (stopRequested) {
                     appendLog("Stopped listening on port " + port + ".");
@@ -348,6 +382,30 @@ public class FileTransferUI extends JFrame {
 
     private void setStatus(String text) {
         SwingUtilities.invokeLater(() -> statusLabel.setText(text));
+    }
+
+    private void updateProgressBar(JProgressBar bar, int percent, String text) {
+        SwingUtilities.invokeLater(() -> {
+            bar.setValue(Math.max(0, Math.min(100, percent)));
+            bar.setString(text);
+        });
+    }
+
+    private static int parseSegmentSizeChoice(String choice) {
+        if (choice == null || choice.startsWith("AUTO")) return AdaptiveTransferSender.AUTO_SEGMENT_BYTES;
+        if (choice.equals("32 KB")) return 32 * 1024;
+        if (choice.equals("256 KB")) return 256 * 1024;
+        if (choice.equals("1 MB")) return 1024 * 1024;
+        if (choice.equals("4 MB")) return 4 * 1024 * 1024;
+        return AdaptiveTransferSender.AUTO_SEGMENT_BYTES;
+    }
+
+    private static long safeFileSize(Path path) {
+        try {
+            return Files.size(path);
+        } catch (Exception e) {
+            return 0;
+        }
     }
 
     private static String detectLocalIpv4s() {

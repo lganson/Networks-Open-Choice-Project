@@ -107,6 +107,11 @@ public class AdaptiveClientTest {
             AdaptiveTransferReceiver receiver = new AdaptiveTransferReceiver(serverLayer, 80, true);
             AdaptiveTransferSender sender = new AdaptiveTransferSender(clientLayer, 32 * 1024, null, true);
 
+            long[] lastSenderProgress = {-1};
+            long[] lastReceiverProgress = {-1};
+            sender.setProgressListener((done, total, proto) -> lastSenderProgress[0] = done);
+            receiver.setProgressListener((done, total, proto) -> lastReceiverProgress[0] = done);
+
             AtomicReference<AdaptiveTransferReceiver.Result> resultRef = new AtomicReference<>();
             AtomicReference<Exception> errRef = new AtomicReference<>();
             Thread serverThread = new Thread(() -> {
@@ -130,6 +135,8 @@ public class AdaptiveClientTest {
             assert result.integrityPassed() : "UDP SHA-256 check failed";
             assert Arrays.equals(fileData, result.data()) : "UDP payload mismatch";
             assert sha256Hex(fileData).equals(report.sha256Hex());
+            assert lastSenderProgress[0] == fileData.length : "Sender progress did not reach 100%: " + lastSenderProgress[0];
+            assert lastReceiverProgress[0] == fileData.length : "Receiver progress did not reach 100%: " + lastReceiverProgress[0];
 
             System.out.printf("  UDP Loopback Complete: %d bytes in %d ms (%.2f KB/s) | Protocols: %s | Integrity: PASS%n",
                     report.totalBytes(), report.totalDurationMs(), report.overallThroughputKBps(),
