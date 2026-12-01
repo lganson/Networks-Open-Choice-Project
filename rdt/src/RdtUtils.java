@@ -160,13 +160,31 @@ public final class RdtUtils {
         double bytesPerSec = done / (elapsedMs / 1000.0);
         double kbps = bytesPerSec / 1024.0;
 
-        String etaStr = "";
-        if (total > done && bytesPerSec > 1.0) {
+        String etaStr;
+        if (done >= total) {
+            etaStr = "";
+        } else if (bytesPerSec <= 1.0) {
+            etaStr = " | ETA --";
+        } else {
             long etaSec = Math.round((total - done) / bytesPerSec);
-            etaStr = " | ETA " + etaSec + "s";
+            etaStr = " | ETA " + formatEtaSeconds(etaSec);
         }
         String protoStr = protocol != null ? " | " + protocol.getDisplayName() : "";
         return String.format("%d%% (%s / %s) | %.1f KB/s%s%s",
                 pct, formatBytes(done), formatBytes(total), kbps, etaStr, protoStr);
+    }
+
+    public static String formatEtaSeconds(long totalSeconds) {
+        if (totalSeconds < 60) {
+            return totalSeconds + "s";
+        }
+        long minutes = totalSeconds / 60;
+        long seconds = totalSeconds % 60;
+        if (minutes < 60) {
+            return String.format("%dm %02ds", minutes, seconds);
+        }
+        long hours = minutes / 60;
+        long remMinutes = minutes % 60;
+        return String.format("%dh %02dm", hours, remMinutes);
     }
 }

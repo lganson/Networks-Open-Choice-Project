@@ -309,15 +309,18 @@ public class FileTransferUI extends JFrame {
         new Thread(() -> {
             try {
                 // Phase 1: Custom UDP RDT transfer
-                long rdtStartMs = System.currentTimeMillis();
+                final long[] rdtStartMs = {0L};
                 AdaptiveTransferSender.Report rdtReport;
                 try (NetworkTransmissionLayer layer = new NetworkTransmissionLayer(0, host, port)) {
                     AdaptiveTransferSender sender = new AdaptiveTransferSender(
                             layer, segmentBytes, forced, true, this::appendLog);
                     sender.setProgressListener((done, total, protocol) -> {
+                        if (rdtStartMs[0] == 0L) {
+                            rdtStartMs[0] = System.currentTimeMillis();
+                        }
                         int pct = total > 0 ? (int) Math.min(100, Math.round((done * 100.0) / total)) : 100;
                         String prefix = diagnosticCompareTcp ? "[1/2 RDT] " : "";
-                        updateProgressBar(sendProgressBar, pct, prefix + RdtUtils.formatProgressSummary(done, total, rdtStartMs, protocol));
+                        updateProgressBar(sendProgressBar, pct, prefix + RdtUtils.formatProgressSummary(done, total, rdtStartMs[0], protocol));
                     });
                     rdtReport = sender.sendFile(filePath);
                 }
