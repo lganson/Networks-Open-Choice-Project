@@ -5,19 +5,24 @@ import java.io.File;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Enumeration;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 /**
- * Simple Swing GUI wrapper for sending and receiving files over UDP
- * (localhost, LAN, or Tailscale) using AdaptiveTransferSender/Receiver.
+ * Swing GUI wrapper for sending and receiving files over UDP (RDT) and TCP (baseline)
+ * across localhost, LAN, or Tailscale, including a side-by-side Diagnostic Compare mode.
  */
 public class FileTransferUI extends JFrame {
-    private final JTextArea logArea = new JTextArea(14, 70);
+    private final JTextArea logArea = new JTextArea(15, 72);
     private final JLabel statusLabel = new JLabel("Ready");
 
     // Send tab controls
@@ -29,6 +34,7 @@ public class FileTransferUI extends JFrame {
             "AUTO (Scales with file)", "32 KB", "256 KB", "1 MB", "4 MB"
     });
     private final JButton sendButton = new JButton("Send File");
+    private final JButton diagnosticButton = new JButton("Diagnostic: RDT vs TCP");
     private final JProgressBar sendProgressBar = new JProgressBar(0, 100);
 
     // Receive tab controls
@@ -39,12 +45,13 @@ public class FileTransferUI extends JFrame {
     private final JProgressBar receiveProgressBar = new JProgressBar(0, 100);
 
     private volatile NetworkTransmissionLayer activeReceiveLayer = null;
+    private volatile ServerSocket activeTcpServerSocket = null;
     private volatile boolean stopRequested = false;
 
     public FileTransferUI() {
         super("RDT Adaptive UDP File Transfer");
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
-        setMinimumSize(new Dimension(760, 580));
+        setMinimumSize(new Dimension(780, 620));
 
         JPanel root = new JPanel(new BorderLayout(10, 10));
         root.setBorder(new EmptyBorder(12, 12, 12, 12));
@@ -111,11 +118,18 @@ public class FileTransferUI extends JFrame {
         gbc.gridx = 3;
         panel.add(segmentSizeCombo, gbc);
 
-        // Row 3: Send button
+        // Row 3: Send & Diagnostic buttons
+        JPanel btnRow = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
         sendButton.setFont(sendButton.getFont().deriveFont(Font.BOLD));
-        sendButton.addActionListener(e -> startSend());
+        sendButton.addActionListener(e -> startSend(false));
+        diagnosticButton.setToolTipText("Sends the selected file over RDT (UDP) and then over regular OS TCP on the same port, logging full comparison metrics.");
+        diagnosticButton.addActionListener(e -> startSend(true));
+
+        btnRow.add(diagnosticButton);
+        btnRow.add(sendButton);
+
         gbc.gridx = 1; gbc.gridy = 3; gbc.gridwidth = 3; gbc.anchor = GridBagConstraints.EAST;
-        panel.add(sendButton, gbc);
+        panel.add(btnRow, gbc);
 
         // Row 4: Send Progress Bar
         sendProgressBar.setStringPainted(true);
@@ -144,7 +158,7 @@ public class FileTransferUI extends JFrame {
 
         // Row 1: Listen Port
         gbc.gridx = 0; gbc.gridy = 1; gbc.gridwidth = 1; gbc.fill = GridBagConstraints.NONE; gbc.weightx = 0;
-        panel.add(new JLabel("Listen Port:"), gbc);
+        panel.add(new JLabel("Listen Port (UDP + TCP):"), gbc);
 
         gbc.gridx = 1;
         panel.add(listenPortField, gbc);
@@ -187,11 +201,16 @@ public class FileTransferUI extends JFrame {
     private JPanel buildLogPanel() {
         JPanel panel = new JPanel(new BorderLayout(4, 4));
         JPanel header = new JPanel(new BorderLayout());
-        header.add(new JLabel("Live Transfer & Protocol Log:"), BorderLayout.WEST);
+        header.add(new JLabel("Live Transfer & Diagnostic Log:"), BorderLayout.WEST);
 
+        JPanel logBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
+        JButton saveLogBtn = new JButton("Save Log...");
+        saveLogBtn.addActionListener(e -> saveLogToFile());
         JButton clearBtn = new JButton("Clear Log");
         clearBtn.addActionListener(e -> logArea.setText(""));
-        header.add(clearBtn, BorderLayout.EAST);
+        logBtns.add(saveLogBtn);
+        logBtns.add(clearBtn);
+        header.add(logBtns, BorderLayout.EAST);
 
         logArea.setEditable(false);
         logArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
@@ -235,7 +254,20 @@ public class FileTransferUI extends JFrame {
         }
     }
 
-    private void startSend() {
+    private void saveLogToFile() {
+        JFileChooser chooser = new JFileChooser();
+        chooser.setSelectedFile(new File("rdt_diagnostic_log.txt"));
+        if (chooser.showSaveDialog(this) == JFileChooser.APPROVE_OPTION) {
+            try {
+                Files.writeString(chooser.getSelectedFile().toPath(), logArea.getText());
+                setStatus("Log saved to " + chooser.getSelectedFile().getName());
+            } catch (Exception ex) {
+                JOptionPane.showMessageDialog(this, "Failed to save log:\n" + ex.getMessage(), "Save Error", JOptionPane.ERROR_MESSAGE);
+            }
+        }
+    }
+
+    private void startSend(boolean diagnosticCompareTcp) {
         String host = destHostField.getText().trim();
         String portStr = destPortField.getText().trim();
         String fileStr = sendFileField.getText().trim();
@@ -263,39 +295,115 @@ public class FileTransferUI extends JFrame {
         String selected = (String) protocolCombo.getSelectedItem();
         RdtProtocol forced = (selected == null || selected.startsWith("AUTO")) ? null : RdtProtocol.valueOf(selected);
         int segmentBytes = parseSegmentSizeChoice((String) segmentSizeCombo.getSelectedItem());
+        String modeLabel = forced == null ? "AUTO" : forced.name();
 
-        sendButton.setEnabled(false);
+        setSendButtonsEnabled(false);
         updateProgressBar(sendProgressBar, 0, "Probing network...");
-        setStatus("Sending " + filePath.getFileName() + " to " + host + ":" + port + "...");
-        appendLog(String.format("=== Starting Send: %s (%s) -> %s:%d (Mode: %s, Segment: %s) ===",
+        setStatus((diagnosticCompareTcp ? "[Diagnostic] " : "") + "Sending " + filePath.getFileName() + " to " + host + ":" + port + "...");
+        appendLog(String.format("=== Starting %sSend: %s (%s) -> %s:%d (Mode: %s, Segment: %s) ===",
+                diagnosticCompareTcp ? "Diagnostic RDT vs TCP " : "",
                 filePath.getFileName(), RdtUtils.formatBytes(safeFileSize(filePath)),
-                host, port, forced == null ? "AUTO" : forced,
+                host, port, modeLabel,
                 segmentBytes == 0 ? "AUTO" : RdtUtils.formatBytes(segmentBytes)));
 
         new Thread(() -> {
-            long startMs = System.currentTimeMillis();
-            try (NetworkTransmissionLayer layer = new NetworkTransmissionLayer(0, host, port)) {
-                AdaptiveTransferSender sender = new AdaptiveTransferSender(
-                        layer, segmentBytes, forced, true, this::appendLog);
-                sender.setProgressListener((done, total, protocol) -> {
-                    int pct = total > 0 ? (int) Math.min(100, Math.round((done * 100.0) / total)) : 100;
-                    updateProgressBar(sendProgressBar, pct, RdtUtils.formatProgressSummary(done, total, startMs, protocol));
-                });
-                AdaptiveTransferSender.Report report = sender.sendFile(filePath);
+            try {
+                // Phase 1: Custom UDP RDT transfer
+                long rdtStartMs = System.currentTimeMillis();
+                AdaptiveTransferSender.Report rdtReport;
+                try (NetworkTransmissionLayer layer = new NetworkTransmissionLayer(0, host, port)) {
+                    AdaptiveTransferSender sender = new AdaptiveTransferSender(
+                            layer, segmentBytes, forced, true, this::appendLog);
+                    sender.setProgressListener((done, total, protocol) -> {
+                        int pct = total > 0 ? (int) Math.min(100, Math.round((done * 100.0) / total)) : 100;
+                        String prefix = diagnosticCompareTcp ? "[1/2 RDT] " : "";
+                        updateProgressBar(sendProgressBar, pct, prefix + RdtUtils.formatProgressSummary(done, total, rdtStartMs, protocol));
+                    });
+                    rdtReport = sender.sendFile(filePath);
+                }
 
-                updateProgressBar(sendProgressBar, 100, String.format("Complete: %s in %d ms (%.1f KB/s)",
-                        RdtUtils.formatBytes(report.totalBytes()), report.totalDurationMs(), report.overallThroughputKBps()));
-                appendLog(String.format("Done! %d bytes in %d ms (%.2f KB/s) | SHA-256: %s",
-                        report.totalBytes(), report.totalDurationMs(), report.overallThroughputKBps(), report.sha256Hex()));
-                setStatus("Send complete (" + report.totalDurationMs() + " ms, " + String.format("%.1f KB/s", report.overallThroughputKBps()) + ")");
+                appendLog(String.format("[RDT Complete] %d bytes in %d ms (%.2f KB/s) | SHA-256: %s",
+                        rdtReport.totalBytes(), rdtReport.totalDurationMs(), rdtReport.overallThroughputKBps(), rdtReport.sha256Hex()));
+
+                if (!diagnosticCompareTcp) {
+                    updateProgressBar(sendProgressBar, 100, String.format("Complete: %s in %d ms (%.1f KB/s)",
+                            RdtUtils.formatBytes(rdtReport.totalBytes()), rdtReport.totalDurationMs(), rdtReport.overallThroughputKBps()));
+                    setStatus("Send complete (" + rdtReport.totalDurationMs() + " ms, " + String.format("%.1f KB/s", rdtReport.overallThroughputKBps()) + ")");
+                    return;
+                }
+
+                // Brief pause before TCP baseline phase
+                Thread.sleep(200);
+                updateProgressBar(sendProgressBar, 0, "[2/2 TCP] Connecting...");
+                setStatus("[Diagnostic 2/2] Sending over regular OS TCP to " + host + ":" + port + "...");
+
+                // Phase 2: Regular OS TCP transfer
+                long tcpStartMs = System.currentTimeMillis();
+                TcpBaselineTransfer.Result tcpResult = TcpBaselineTransfer.sendFile(
+                        host,
+                        port,
+                        filePath,
+                        (done, total, ignored) -> {
+                            int pct = total > 0 ? (int) Math.min(100, Math.round((done * 100.0) / total)) : 100;
+                            updateProgressBar(sendProgressBar, pct, "[2/2 TCP] " + RdtUtils.formatProgressSummary(done, total, tcpStartMs, null) + " | OS TCP");
+                        },
+                        this::appendLog
+                );
+
+                logDiagnosticSummary(modeLabel, rdtReport, tcpResult);
+                updateProgressBar(sendProgressBar, 100, String.format("Diagnostic Done | RDT: %d ms (%.1f KB/s) | TCP: %d ms (%.1f KB/s)",
+                        rdtReport.totalDurationMs(), rdtReport.overallThroughputKBps(),
+                        tcpResult.durationMs(), tcpResult.throughputKBps()));
+                setStatus(String.format("Diagnostic complete — RDT: %d ms | TCP: %d ms",
+                        rdtReport.totalDurationMs(), tcpResult.durationMs()));
             } catch (Exception ex) {
                 updateProgressBar(sendProgressBar, 0, "Failed");
                 appendLog("[ERROR] Send failed: " + ex.getMessage());
                 setStatus("Send failed: " + ex.getMessage());
             } finally {
-                SwingUtilities.invokeLater(() -> sendButton.setEnabled(true));
+                SwingUtilities.invokeLater(() -> setSendButtonsEnabled(true));
             }
         }, "rdt-send-thread").start();
+    }
+
+    private void logDiagnosticSummary(String modeLabel, AdaptiveTransferSender.Report rdt, TcpBaselineTransfer.Result tcp) {
+        long totalOrig = 0;
+        long totalRetx = 0;
+        long totalErrMs = 0;
+        Set<String> protocolsUsed = new LinkedHashSet<>();
+        for (var seg : rdt.segments()) {
+            totalOrig += seg.stats().getOriginalPacketsSent();
+            totalRetx += seg.stats().getRetransmissions();
+            totalErrMs += seg.stats().getErrorHandlingTimeMs();
+            protocolsUsed.add(seg.protocol().getDisplayName());
+        }
+        double retxPct = (totalOrig + totalRetx) > 0 ? (totalRetx * 100.0) / (totalOrig + totalRetx) : 0.0;
+        double ratio = tcp.durationMs() > 0 ? (double) rdt.totalDurationMs() / tcp.durationMs() : 0.0;
+
+        StringBuilder sb = new StringBuilder();
+        sb.append("\n==================== DIAGNOSTIC COMPARISON (RDT vs OS TCP) ====================\n");
+        sb.append(String.format(Locale.US, "File: %-30s | Size: %s (%d bytes)%n",
+                rdt.fileName(), RdtUtils.formatBytes(rdt.totalBytes()), rdt.totalBytes()));
+        sb.append(String.format(Locale.US, "RDT Mode: %-18s | Protocols Used: %s%n", modeLabel, protocolsUsed));
+        sb.append("-------------------------------------------------------------------------------\n");
+        sb.append(String.format(Locale.US, "  [UDP RDT]  Duration: %7d ms | Throughput: %9.2f KB/s | Segments: %d%n",
+                rdt.totalDurationMs(), rdt.overallThroughputKBps(), rdt.segments().size()));
+        sb.append(String.format(Locale.US, "             Orig Pkts: %6d | Retransmissions: %d (%.2f%%) | ErrTime: %d ms%n",
+                totalOrig, totalRetx, retxPct, totalErrMs));
+        sb.append(String.format(Locale.US, "             SHA-256: %s%n", rdt.sha256Hex()));
+        sb.append(String.format(Locale.US, "  [OS TCP]   Duration: %7d ms | Throughput: %9.2f KB/s | Integrity: %s%n",
+                tcp.durationMs(), tcp.throughputKBps(), tcp.integrityPassed() ? "PASS" : "FAIL"));
+        sb.append(String.format(Locale.US, "             SHA-256: %s%n", tcp.sha256Hex()));
+        sb.append("-------------------------------------------------------------------------------\n");
+        sb.append(String.format(Locale.US, "  Comparison: RDT took %.2fx TCP time (%.1f%% of TCP throughput)%n",
+                ratio, tcp.throughputKBps() > 0 ? (rdt.overallThroughputKBps() / tcp.throughputKBps()) * 100.0 : 0.0));
+        sb.append(String.format(Locale.US, "  CSV: %s,%d,%s,%d,%.2f,%d,%d,%.2f,%d,%d,%.2f,%b%n",
+                rdt.fileName(), rdt.totalBytes(), modeLabel,
+                rdt.totalDurationMs(), rdt.overallThroughputKBps(),
+                totalOrig, totalRetx, retxPct, totalErrMs,
+                tcp.durationMs(), tcp.throughputKBps(), tcp.integrityPassed()));
+        sb.append("===============================================================================");
+        appendLog(sb.toString());
     }
 
     private void startListening() {
@@ -319,34 +427,77 @@ public class FileTransferUI extends JFrame {
         stopRequested = false;
         listenButton.setEnabled(false);
         stopListenButton.setEnabled(true);
-        updateProgressBar(receiveProgressBar, 0, "Waiting for sender on port " + port + "...");
-        setStatus("Listening on UDP port " + port + "...");
-        appendLog("=== Listening on UDP port " + port + " (saving to " + outDir.toAbsolutePath() + ") ===");
+        updateProgressBar(receiveProgressBar, 0, "Listening (UDP + TCP) on port " + port + "...");
+        setStatus("Listening on UDP & TCP port " + port + "...");
+        appendLog("=== Listening on UDP & TCP port " + port + " (saving to " + outDir.toAbsolutePath() + ") ===");
 
+        // Background TCP listener for Diagnostic RDT vs TCP comparison sends
         new Thread(() -> {
-            final long[] transferStartMs = {0L};
+            try (ServerSocket serverSocket = new ServerSocket(port)) {
+                activeTcpServerSocket = serverSocket;
+                while (!stopRequested) {
+                    Socket client = serverSocket.accept();
+                    long[] tcpRecvStart = {0L};
+                    try {
+                        TcpBaselineTransfer.Result res = TcpBaselineTransfer.receiveSingle(
+                                client,
+                                outDir,
+                                (done, total, ignored) -> {
+                                    if (tcpRecvStart[0] == 0L) tcpRecvStart[0] = System.currentTimeMillis();
+                                    int pct = total > 0 ? (int) Math.min(100, Math.round((done * 100.0) / total)) : 100;
+                                    updateProgressBar(receiveProgressBar, pct, "[TCP] " + RdtUtils.formatProgressSummary(done, total, tcpRecvStart[0], null) + " | OS TCP");
+                                },
+                                this::appendLog
+                        );
+                        updateProgressBar(receiveProgressBar, 100, String.format("TCP Complete: %s (%s)",
+                                RdtUtils.formatBytes(res.totalBytes()), res.integrityPassed() ? "SHA-256 PASS" : "SHA-256 FAIL"));
+                        appendLog(String.format("[TCP Baseline] Saved '%s' (%d bytes) in %d ms (%.2f KB/s) | SHA-256: %s (%s)",
+                                res.savedFile().toAbsolutePath(), res.totalBytes(), res.durationMs(), res.throughputKBps(),
+                                res.integrityPassed() ? "PASS" : "FAIL", res.sha256Hex()));
+                        setStatus("Received TCP " + res.fileName() + " (" + (res.integrityPassed() ? "PASS" : "FAIL") + ") — still listening");
+                    } catch (Exception ex) {
+                        if (!stopRequested) {
+                            appendLog("[TCP ERROR] " + ex.getMessage());
+                        }
+                    }
+                }
+            } catch (Exception ex) {
+                if (!stopRequested) {
+                    appendLog("[TCP Listener Error] " + ex.getMessage());
+                }
+            } finally {
+                activeTcpServerSocket = null;
+            }
+        }, "tcp-recv-thread").start();
+
+        // Main UDP RDT listener loop (stays active across multiple transfers until Stop is clicked)
+        new Thread(() -> {
             try (NetworkTransmissionLayer layer = new NetworkTransmissionLayer(port)) {
                 activeReceiveLayer = layer;
-                AdaptiveTransferReceiver receiver = new AdaptiveTransferReceiver(layer, 40, true, this::appendLog);
-                receiver.setProgressListener((done, total, protocol) -> {
-                    if (transferStartMs[0] == 0L) {
-                        transferStartMs[0] = System.currentTimeMillis();
-                    }
-                    int pct = total > 0 ? (int) Math.min(100, Math.round((done * 100.0) / total)) : 0;
-                    updateProgressBar(receiveProgressBar, pct, RdtUtils.formatProgressSummary(done, total, transferStartMs[0], protocol));
-                });
-                AdaptiveTransferReceiver.Result result = receiver.receiveToDirectory(outDir);
+                while (!stopRequested) {
+                    layer.resetPeer();
+                    final long[] transferStartMs = {0L};
+                    AdaptiveTransferReceiver receiver = new AdaptiveTransferReceiver(layer, 40, true, this::appendLog);
+                    receiver.setProgressListener((done, total, protocol) -> {
+                        if (transferStartMs[0] == 0L) {
+                            transferStartMs[0] = System.currentTimeMillis();
+                        }
+                        int pct = total > 0 ? (int) Math.min(100, Math.round((done * 100.0) / total)) : 0;
+                        updateProgressBar(receiveProgressBar, pct, "[RDT] " + RdtUtils.formatProgressSummary(done, total, transferStartMs[0], protocol));
+                    });
+                    AdaptiveTransferReceiver.Result result = receiver.receiveToDirectory(outDir);
 
-                Path outFile = result.savedFile() != null ? result.savedFile() : outDir.resolve(result.fileName());
-                updateProgressBar(receiveProgressBar, 100, String.format("Complete: %s (%s)",
-                        RdtUtils.formatBytes(result.totalBytes()), result.integrityPassed() ? "SHA-256 PASS" : "SHA-256 FAIL"));
-                appendLog(String.format("Saved '%s' (%d bytes) from %s:%d | Segments: %d | SHA-256: %s (%s)",
-                        outFile.toAbsolutePath(), result.totalBytes(),
-                        layer.getDestinationAddress(), layer.getDestinationPort(),
-                        result.segmentProtocols().size(),
-                        result.integrityPassed() ? "PASS" : "FAIL",
-                        result.actualSha256()));
-                setStatus("Received " + outFile.getFileName() + " (" + (result.integrityPassed() ? "SHA-256 PASS" : "SHA-256 FAIL") + ")");
+                    Path outFile = result.savedFile() != null ? result.savedFile() : outDir.resolve(result.fileName());
+                    updateProgressBar(receiveProgressBar, 100, String.format("RDT Complete: %s (%s)",
+                            RdtUtils.formatBytes(result.totalBytes()), result.integrityPassed() ? "SHA-256 PASS" : "SHA-256 FAIL"));
+                    appendLog(String.format("[RDT Complete] Saved '%s' (%d bytes) from %s:%d | Segments: %d | SHA-256: %s (%s)",
+                            outFile.toAbsolutePath(), result.totalBytes(),
+                            layer.getDestinationAddress(), layer.getDestinationPort(),
+                            result.segmentProtocols().size(),
+                            result.integrityPassed() ? "PASS" : "FAIL",
+                            result.actualSha256()));
+                    setStatus("Received RDT " + outFile.getFileName() + " (" + (result.integrityPassed() ? "PASS" : "FAIL") + ") — still listening");
+                }
             } catch (Exception ex) {
                 if (stopRequested) {
                     appendLog("Stopped listening on port " + port + ".");
@@ -357,6 +508,8 @@ public class FileTransferUI extends JFrame {
                 }
             } finally {
                 activeReceiveLayer = null;
+                stopRequested = true;
+                closeQuietly(activeTcpServerSocket);
                 SwingUtilities.invokeLater(() -> {
                     listenButton.setEnabled(true);
                     stopListenButton.setEnabled(false);
@@ -367,9 +520,21 @@ public class FileTransferUI extends JFrame {
 
     private void stopListening() {
         stopRequested = true;
-        NetworkTransmissionLayer layer = activeReceiveLayer;
-        if (layer != null) {
-            layer.close();
+        closeQuietly(activeReceiveLayer);
+        closeQuietly(activeTcpServerSocket);
+    }
+
+    private void setSendButtonsEnabled(boolean enabled) {
+        sendButton.setEnabled(enabled);
+        diagnosticButton.setEnabled(enabled);
+    }
+
+    private static void closeQuietly(AutoCloseable c) {
+        if (c != null) {
+            try {
+                c.close();
+            } catch (Exception ignored) {
+            }
         }
     }
 
