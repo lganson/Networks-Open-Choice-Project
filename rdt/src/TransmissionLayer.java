@@ -1,4 +1,4 @@
-public interface TransmissionLayer {
+public interface TransmissionLayer extends AutoCloseable {
     /**
      * Sends a packet across the layer.
      * @param packet the packet to transmit.
