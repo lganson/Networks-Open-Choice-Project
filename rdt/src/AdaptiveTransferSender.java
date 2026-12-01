@@ -85,7 +85,7 @@ public class AdaptiveTransferSender {
         } else if (totalBytes <= 128L * 1024 * 1024) {
             return 2 * 1024 * 1024;    // <= 128 MB -> 2 MB segments
         } else {
-            return 16 * 1024 * 1024;   // > 128 MB -> 16 MB segments (~20 segments for 323 MB)
+            return 32 * 1024 * 1024;   // > 128 MB -> 32 MB segments (~10 segments for 323 MB)
         }
     }
 
@@ -146,15 +146,13 @@ public class AdaptiveTransferSender {
         }
 
         try {
-            // 1. Single initial live network probe before starting transfer
-            NetworkMetrics metrics = NetworkProber.probe(telemetryLayer, 0, 8, 500);
-            log(String.format("[AdaptiveSender] Initial probe: %s | Segment size: %s",
-                    metrics, RdtUtils.formatBytes(effectiveSegmentBytes)));
-
-            // 2. Send FILE metadata handshake reliably
+            // 1. Combined FILE handshake + initial probe burst in 1 RTT (0ms sleep)
             String safeName = fileName.replace(":", "_");
             String fileHeader = "FILE:" + safeName + ":" + totalBytes + ":" + sha256;
-            sendControlAndWaitAck(nextCtrlSeq--, fileHeader, Math.max(150, metrics.getRecommendedTimeoutMs()));
+            NetworkMetrics metrics = NetworkProber.probeWithControl(
+                    telemetryLayer, nextCtrlSeq--, fileHeader.getBytes(StandardCharsets.UTF_8), 4, 500);
+            log(String.format("[AdaptiveSender] Combined FILE+Probe: %s | Segment size: %s",
+                    metrics, RdtUtils.formatBytes(effectiveSegmentBytes)));
             emitProgress(0, totalBytes, null);
 
             // 3. Stream segments, adapting via passive in-band telemetry between segments
