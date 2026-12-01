@@ -1,0 +1,148 @@
+import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Reliable Blast UDP (RBUDP) Sender.
+ * Blasts packets in paced rounds without per-packet ACKs, then queries the
+ * receiver via SYN for a compact list of missing sequence numbers to retransmit.
+ */
+public class RbudpSender implements RdtSender {
+    private final TransmissionLayer layer;
+    private final long timeoutMs;
+    private final long paceDelayMs;
+    private final int maxRounds;
+    private final TransferStats stats = new TransferStats();
+    private int nextSeqStart = 0;
+
+    public RbudpSender(TransmissionLayer layer) {
+        this(layer, 100, 0, 100);
+    }
+
+    public RbudpSender(TransmissionLayer layer, long timeoutMs) {
+        this(layer, timeoutMs, 0, 100);
+    }
+
+    public RbudpSender(TransmissionLayer layer, long timeoutMs, long paceDelayMs, int maxRounds) {
+        this.layer = layer;
+        this.timeoutMs = timeoutMs;
+        this.paceDelayMs = Math.max(0, paceDelayMs);
+        this.maxRounds = maxRounds;
+    }
+
+    @Override
+    public void sendData(byte[] data) throws Exception {
+        if (stats.getStartTimeMs() == 0) {
+            stats.start();
+        }
+        List<Packet> packets = RdtUtils.chunkData(data, nextSeqStart);
+        if (packets.isEmpty()) {
+            return;
+        }
+
+        int startSeq = nextSeqStart;
+        int endSeq = startSeq + packets.size();
+        nextSeqStart = endSeq;
+
+        // Round 1: Blast all packets in the batch
+        for (Packet pkt : packets) {
+            layer.send(pkt);
+            stats.recordOriginalPacketSent();
+            if (paceDelayMs > 0) {
+                Thread.sleep(paceDelayMs);
+            }
+        }
+
+        // Subsequent rounds: Sync with receiver and retransmit only missing packets
+        int rounds = 0;
+        while (true) {
+            rounds++;
+            if (maxRounds > 0 && rounds > maxRounds) {
+                throw new IllegalStateException("Max rounds exceeded in RBUDP at endSeq=" + endSeq);
+            }
+
+            long syncSentAt = System.currentTimeMillis();
+            layer.send(Packet.createSyn(endSeq, new byte[0]));
+            Packet feedback = waitForSyncFeedback(endSeq, syncSentAt + timeoutMs);
+
+            if (feedback == null) {
+                stats.addErrorHandlingTimeMs(System.currentTimeMillis() - syncSentAt);
+                continue;
+            }
+
+            if (feedback.getType() == Packet.Type.ACK && feedback.getAckNum() == endSeq) {
+                for (Packet pkt : packets) {
+                    stats.addBytesTransferred(pkt.getPayload().length);
+                }
+                break;
+            }
+
+            if (feedback.getType() == Packet.Type.NACK && feedback.getSeqNum() == endSeq) {
+                List<Integer> missingSeqs = unpackMissingSeqs(feedback.getPayload());
+                stats.addErrorHandlingTimeMs(System.currentTimeMillis() - syncSentAt);
+                for (int seq : missingSeqs) {
+                    if (seq >= startSeq && seq < endSeq) {
+                        layer.send(packets.get(seq - startSeq));
+                        stats.recordRetransmission();
+                        if (paceDelayMs > 0) {
+                            Thread.sleep(paceDelayMs);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private Packet waitForSyncFeedback(int expectedEndSeq, long deadline) throws Exception {
+        while (true) {
+            long remaining = deadline - System.currentTimeMillis();
+            if (remaining <= 0) {
+                return null;
+            }
+            Packet pkt = layer.receive(remaining);
+            if (pkt == null) {
+                return null;
+            }
+            if (!pkt.isValid()) {
+                stats.recordCorruptedPacketReceived();
+                continue;
+            }
+            if (pkt.getType() == Packet.Type.ACK && pkt.getAckNum() == expectedEndSeq) {
+                return pkt;
+            }
+            if (pkt.getType() == Packet.Type.NACK && pkt.getSeqNum() == expectedEndSeq) {
+                return pkt;
+            }
+        }
+    }
+
+    private List<Integer> unpackMissingSeqs(byte[] payload) {
+        List<Integer> list = new ArrayList<>();
+        ByteBuffer bb = ByteBuffer.wrap(payload);
+        while (bb.remaining() >= 4) {
+            list.add(bb.getInt());
+        }
+        return list;
+    }
+
+    @Override
+    public void finish() throws Exception {
+        if (stats.getStartTimeMs() == 0) {
+            stats.start();
+        }
+        Packet fin = Packet.createFin(nextSeqStart);
+        RdtUtils.sendReliablyStopAndWait(layer, fin, timeoutMs, RdtUtils.DEFAULT_MAX_FIN_RETRIES, stats);
+        nextSeqStart++;
+        stats.finish();
+    }
+
+    @Override
+    public TransferStats getStats() {
+        return stats;
+    }
+
+    @Override
+    public RdtProtocol getProtocol() {
+        return RdtProtocol.RBUDP;
+    }
+}
