@@ -1,0 +1,141 @@
+import java.io.ByteArrayOutputStream;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Shared protocol utilities for packet chunking, validation, and FIN teardown.
+ */
+public final class RdtUtils {
+    public static final int DEFAULT_MAX_FIN_RETRIES = 15;
+    public static final long DEFAULT_LINGER_MS = 120;
+
+    private RdtUtils() {}
+
+    /**
+     * Splits raw data into DATA packets starting at startSeqNum.
+     */
+    public static List<Packet> chunkData(byte[] data, int startSeqNum) {
+        return chunkData(data, startSeqNum, Packet.MAX_PAYLOAD_SIZE);
+    }
+
+    /**
+     * Splits raw data into DATA packets starting at startSeqNum with a custom max payload size.
+     */
+    public static List<Packet> chunkData(byte[] data, int startSeqNum, int maxPayloadSize) {
+        List<Packet> packets = new ArrayList<>();
+        if (data == null || data.length == 0) {
+            return packets;
+        }
+
+        int seq = startSeqNum;
+        int offset = 0;
+        while (offset < data.length) {
+            int len = Math.min(maxPayloadSize, data.length - offset);
+            packets.add(Packet.createData(seq++, data, offset, len));
+            offset += len;
+        }
+        return packets;
+    }
+
+    /**
+     * Reliably sends a single control/data packet using stop-and-wait with retries.
+     * Used by all protocols for the FIN teardown handshake after data is ACKed.
+     */
+    public static void sendReliablyStopAndWait(
+            TransmissionLayer layer,
+            Packet packet,
+            long timeoutMs,
+            int maxRetries,
+            TransferStats stats
+    ) throws Exception {
+        int attempts = 0;
+        while (true) {
+            if (attempts == 0) {
+                stats.recordOriginalPacketSent();
+            } else {
+                stats.recordRetransmission();
+            }
+
+            long sendTime = System.currentTimeMillis();
+            layer.send(packet);
+            long deadline = sendTime + timeoutMs;
+
+            while (true) {
+                long remaining = deadline - System.currentTimeMillis();
+                if (remaining <= 0) {
+                    stats.addErrorHandlingTimeMs(System.currentTimeMillis() - sendTime);
+                    break;
+                }
+
+                Packet response = layer.receive(remaining);
+                if (response == null) {
+                    stats.addErrorHandlingTimeMs(System.currentTimeMillis() - sendTime);
+                    break;
+                }
+
+                if (!response.isValid()) {
+                    stats.recordCorruptedPacketReceived();
+                    continue;
+                }
+
+                if (response.getType() == Packet.Type.ACK) {
+                    if (response.getAckNum() == packet.getSeqNum()) {
+                        return;
+                    } else if (response.getAckNum() < packet.getSeqNum()) {
+                        stats.recordDuplicateAck();
+                    }
+                }
+            }
+
+            attempts++;
+            if (maxRetries > 0 && attempts >= maxRetries) {
+                if (packet.getType() == Packet.Type.FIN) {
+                    // Receiver may have already completed after sending FIN-ACK that was lost
+                    return;
+                }
+                throw new IllegalStateException("Max retries exceeded for packet seq=" + packet.getSeqNum());
+            }
+        }
+    }
+
+    /**
+     * Sends FIN-ACK and lingers briefly to re-ACK any duplicate FIN packets
+     * in case the initial FIN-ACK was dropped.
+     */
+    public static void handleFinAndLinger(
+            TransmissionLayer layer,
+            int finSeqNum,
+            long lingerMs,
+            TransferStats stats
+    ) throws Exception {
+        Packet finAck = Packet.createAck(finSeqNum);
+        layer.send(finAck);
+
+        long deadline = System.currentTimeMillis() + lingerMs;
+        while (true) {
+            long remaining = deadline - System.currentTimeMillis();
+            if (remaining <= 0) {
+                break;
+            }
+            Packet extra = layer.receive(remaining);
+            if (extra == null) {
+                break;
+            }
+            if (!extra.isValid()) {
+                stats.recordCorruptedPacketReceived();
+                continue;
+            }
+            if (extra.getType() == Packet.Type.FIN && extra.getSeqNum() <= finSeqNum) {
+                stats.recordDuplicatePacketReceived();
+                layer.send(Packet.createAck(extra.getSeqNum()));
+            }
+        }
+    }
+
+    public static void appendPayload(ByteArrayOutputStream out, byte[] payload, TransferStats stats) {
+        if (payload != null && payload.length > 0) {
+            out.writeBytes(payload);
+            stats.addBytesTransferred(payload.length);
+        }
+    }
+}

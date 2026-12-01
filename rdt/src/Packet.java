@@ -11,7 +11,9 @@ public class Packet {
         DATA((byte) 1),
         ACK((byte) 2),
         SYN((byte) 3),
-        FIN((byte) 4);
+        FIN((byte) 4),
+        NACK((byte) 5),
+        FEC((byte) 6);
 
         private final byte code;
         Type(byte code) { this.code = code; }
@@ -60,6 +62,22 @@ public class Packet {
     public static Packet createFin(int seqNum) {
         long checksum = computeChecksum(Type.FIN, seqNum, 0, new byte[0]);
         return new Packet(Type.FIN, seqNum, 0, checksum, new byte[0]);
+    }
+
+    public static Packet createNack(int missingSeqNum) {
+        return createNack(missingSeqNum, new byte[0]);
+    }
+
+    public static Packet createNack(int seqNum, byte[] missingPayload) {
+        byte[] payload = missingPayload != null ? missingPayload : new byte[0];
+        long checksum = computeChecksum(Type.NACK, seqNum, 0, payload);
+        return new Packet(Type.NACK, seqNum, 0, checksum, payload);
+    }
+
+    public static Packet createFec(int blockStartSeq, int blockCount, byte[] parityPayload) {
+        byte[] payload = parityPayload != null ? parityPayload : new byte[0];
+        long checksum = computeChecksum(Type.FEC, blockStartSeq, blockCount, payload);
+        return new Packet(Type.FEC, blockStartSeq, blockCount, checksum, payload);
     }
 
     // Serialize packet to byte array
