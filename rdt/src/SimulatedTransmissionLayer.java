@@ -124,6 +124,11 @@ public class SimulatedTransmissionLayer implements TransmissionLayer {
     }
 
     @Override
+    public Packet pollNow() {
+        return incomingQueue.poll();
+    }
+
+    @Override
     public void close() {
         if (ownsScheduler && !scheduler.isShutdown()) {
             scheduler.shutdownNow();

@@ -15,6 +15,13 @@ public interface TransmissionLayer extends AutoCloseable {
     Packet receive(long timeoutMs) throws Exception;
 
     /**
+     * Non-blocking or minimal-wait poll for an already-arrived packet.
+     */
+    default Packet pollNow() throws Exception {
+        return receive(1);
+    }
+
+    /**
      * Closes the transmission layer, stopping background schedulers or closing sockets.
      */
     void close();

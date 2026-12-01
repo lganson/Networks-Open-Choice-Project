@@ -21,6 +21,7 @@ public class NetworkTransmissionLayer implements TransmissionLayer {
      */
     public NetworkTransmissionLayer(int localPort) throws IOException {
         this.socket = new DatagramSocket(localPort);
+        configureSocketBuffers(this.socket);
         this.destinationAddress = null;
         this.destinationPort = -1;
     }
@@ -30,14 +31,25 @@ public class NetworkTransmissionLayer implements TransmissionLayer {
      */
     public NetworkTransmissionLayer(int localPort, String destinationHost, int destinationPort) throws IOException {
         this.socket = new DatagramSocket(localPort);
+        configureSocketBuffers(this.socket);
         this.destinationAddress = InetAddress.getByName(destinationHost);
         this.destinationPort = destinationPort;
     }
 
     public NetworkTransmissionLayer(DatagramSocket socket, InetAddress destinationAddress, int destinationPort) {
         this.socket = socket;
+        configureSocketBuffers(this.socket);
         this.destinationAddress = destinationAddress;
         this.destinationPort = destinationPort;
+    }
+
+    private static void configureSocketBuffers(DatagramSocket sock) {
+        try {
+            // Enlarge OS UDP buffers (4 MB) to prevent burst drops on high-speed transfers
+            sock.setReceiveBufferSize(4 * 1024 * 1024);
+            sock.setSendBufferSize(4 * 1024 * 1024);
+        } catch (Exception ignored) {
+        }
     }
 
     @Override
