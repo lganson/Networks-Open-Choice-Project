@@ -154,11 +154,13 @@ public class TcpLikeSender implements RdtSender {
                             long now = System.currentTimeMillis();
                             int newlyAcked = ackNum - base;
 
-                            // Karn's algorithm: update RTT only from non-retransmitted packets
-                            int lastAckedSeq = ackNum - 1;
-                            Long sentAt = sendTimes.get(lastAckedSeq);
-                            if (sentAt != null && !retransmitted.contains(lastAckedSeq)) {
-                                updateRtt(now - sentAt);
+                            // Karn's algorithm: update RTT only for single-packet, non-retransmitted ACKs
+                            // (multi-packet cumulative ACKs after a stall reflect the lost packet's delay, not link RTT)
+                            if (newlyAcked == 1 && !retransmitted.contains(base)) {
+                                Long sentAt = sendTimes.get(base);
+                                if (sentAt != null) {
+                                    updateRtt(now - sentAt);
+                                }
                             }
 
                             for (int s = base; s < ackNum; s++) {
