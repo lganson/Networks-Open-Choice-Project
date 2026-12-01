@@ -1,17 +1,27 @@
+import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
- * Adaptive file/data transfer sender that probes live network conditions,
- * partitions payloads into segments, selects the best RDT protocol per segment
- * using empirical benchmark rules, and switches protocols dynamically mid-transfer.
+ * Adaptive file/data transfer sender that performs one initial live probe,
+ * auto-scales segment size for large files, streams directly from disk,
+ * and uses passive in-band telemetry (PassiveTelemetryLayer) to switch
+ * protocols mid-transfer without stalling to re-probe between segments.
  */
 public class AdaptiveTransferSender {
-    public static final int DEFAULT_SEGMENT_BYTES = 32 * 1024; // 32 KB per adaptive segment
+    public static final int AUTO_SEGMENT_BYTES = 0;
+    public static final int DEFAULT_SEGMENT_BYTES = 32 * 1024;
     private static final int CTRL_SEQ_START = -1000;
 
     public record SegmentLog(
@@ -34,12 +44,18 @@ public class AdaptiveTransferSender {
             List<SegmentLog> segments
     ) {}
 
-    private final TransmissionLayer layer;
-    private final int segmentBytes;
+    private final PassiveTelemetryLayer telemetryLayer;
+    private final int configuredSegmentBytes; // 0 = auto-scale based on file size
     private final RdtProtocol forcedProtocol; // null = adaptive AUTO mode
     private final boolean verbose;
     private final Consumer<String> logger;
+    private volatile TransferProgressListener progressListener;
     private int nextCtrlSeq = CTRL_SEQ_START;
+
+    private volatile long completedSegmentBytes = 0;
+    private volatile long totalBytesForTransfer = 0;
+    private volatile TransferStats activeSegmentStats = null;
+    private volatile RdtProtocol activeProtocol = null;
 
     public AdaptiveTransferSender(TransmissionLayer layer) {
         this(layer, DEFAULT_SEGMENT_BYTES, null, true, System.out::println);
@@ -50,11 +66,27 @@ public class AdaptiveTransferSender {
     }
 
     public AdaptiveTransferSender(TransmissionLayer layer, int segmentBytes, RdtProtocol forcedProtocol, boolean verbose, Consumer<String> logger) {
-        this.layer = layer;
-        this.segmentBytes = Math.max(Packet.MAX_PAYLOAD_SIZE, segmentBytes);
+        this.telemetryLayer = new PassiveTelemetryLayer(layer);
+        this.configuredSegmentBytes = segmentBytes <= 0 ? AUTO_SEGMENT_BYTES : Math.max(Packet.MAX_PAYLOAD_SIZE, segmentBytes);
         this.forcedProtocol = forcedProtocol;
         this.verbose = verbose;
         this.logger = logger != null ? logger : System.out::println;
+    }
+
+    public void setProgressListener(TransferProgressListener progressListener) {
+        this.progressListener = progressListener;
+    }
+
+    public static int recommendSegmentBytes(long totalBytes) {
+        if (totalBytes <= 256L * 1024) {
+            return 32 * 1024;          // <= 256 KB -> 32 KB segments
+        } else if (totalBytes <= 8L * 1024 * 1024) {
+            return 256 * 1024;         // <= 8 MB -> 256 KB segments
+        } else if (totalBytes <= 128L * 1024 * 1024) {
+            return 1024 * 1024;        // <= 128 MB -> 1 MB segments
+        } else {
+            return 4 * 1024 * 1024;    // > 128 MB -> 4 MB segments
+        }
     }
 
     private void log(String msg) {
@@ -63,93 +95,173 @@ public class AdaptiveTransferSender {
         }
     }
 
+    private void emitProgress(long bytesDone, long total, RdtProtocol protocol) {
+        TransferProgressListener listener = this.progressListener;
+        if (listener != null) {
+            listener.onProgress(bytesDone, total, protocol);
+        }
+    }
+
+    public Report sendFile(Path filePath) throws Exception {
+        long fileSize = Files.size(filePath);
+        String fileName = filePath.getFileName().toString();
+        String sha256 = sha256FileHex(filePath);
+        try (InputStream in = new BufferedInputStream(Files.newInputStream(filePath), 256 * 1024)) {
+            return sendStream(fileName, fileSize, sha256, in);
+        }
+    }
+
     public Report send(String fileName, byte[] data) throws Exception {
-        long transferStart = System.currentTimeMillis();
         String sha256 = sha256Hex(data);
+        try (InputStream in = new ByteArrayInputStream(data)) {
+            return sendStream(fileName, data.length, sha256, in);
+        }
+    }
+
+    private Report sendStream(String fileName, long totalBytes, String sha256, InputStream in) throws Exception {
+        long transferStart = System.currentTimeMillis();
+        int effectiveSegmentBytes = configuredSegmentBytes == AUTO_SEGMENT_BYTES
+                ? recommendSegmentBytes(totalBytes)
+                : configuredSegmentBytes;
+
         List<SegmentLog> segmentLogs = new ArrayList<>();
+        completedSegmentBytes = 0;
+        totalBytesForTransfer = totalBytes;
+        activeSegmentStats = null;
+        activeProtocol = null;
 
-        // 1. Initial live network probe
-        int probeRound = 0;
-        NetworkMetrics metrics = NetworkProber.probe(layer, probeRound++, 8, 500);
-        log("[AdaptiveSender] Initial probe: " + metrics);
-
-        // 2. Send FILE metadata handshake reliably
-        String safeName = fileName.replace(":", "_");
-        String fileHeader = "FILE:" + safeName + ":" + data.length + ":" + sha256;
-        sendControlAndWaitAck(nextCtrlSeq--, fileHeader, Math.max(150, metrics.getRecommendedTimeoutMs()));
-
-        // 3. Stream segments, adapting protocol selection between segments
-        int offset = 0;
-        int segmentIndex = 0;
-        RdtProtocol previousProtocol = null;
-
-        if (data.length == 0) {
-            // Send a single empty segment so receiver writes an empty file cleanly
-            ProtocolSelector.Decision decision = chooseDecision(metrics, 0);
-            String segCmd = "SEG:" + segmentIndex + ":" + decision.protocol().name() + ":" + decision.windowSize();
-            sendControlAndWaitAck(nextCtrlSeq--, segCmd, decision.timeoutMs());
-
-            RdtSender sender = RdtFactory.createSender(decision.protocol(), layer, decision.windowSize(), decision.timeoutMs());
-            sender.sendData(new byte[0]);
-            sender.finish();
-            segmentLogs.add(new SegmentLog(segmentIndex, 0, decision.protocol(), decision.windowSize(),
-                    decision.timeoutMs(), decision.reason(), sender.getStats(), metrics));
+        ScheduledExecutorService progressTicker = null;
+        if (progressListener != null) {
+            progressTicker = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "sender-progress-ticker");
+                t.setDaemon(true);
+                return t;
+            });
+            progressTicker.scheduleAtFixedRate(() -> {
+                TransferStats st = activeSegmentStats;
+                long inSeg = st != null ? st.getTotalBytesTransferred() : 0;
+                long done = Math.min(totalBytesForTransfer, completedSegmentBytes + inSeg);
+                emitProgress(done, totalBytesForTransfer, activeProtocol);
+            }, 100, 100, TimeUnit.MILLISECONDS);
         }
 
-        while (offset < data.length) {
-            int len = Math.min(segmentBytes, data.length - offset);
-            byte[] chunk = Arrays.copyOfRange(data, offset, offset + len);
+        try {
+            // 1. Single initial live network probe before starting transfer
+            NetworkMetrics metrics = NetworkProber.probe(telemetryLayer, 0, 8, 500);
+            log(String.format("[AdaptiveSender] Initial probe: %s | Segment size: %s",
+                    metrics, RdtUtils.formatBytes(effectiveSegmentBytes)));
 
-            if (segmentIndex > 0) {
-                // Re-probe quickly between segments to detect live RTT/jitter/loss shifts
-                NetworkMetrics freshProbe = NetworkProber.probe(layer, probeRound++, 5, 400);
-                SegmentLog prev = segmentLogs.get(segmentLogs.size() - 1);
-                int orig = prev.stats().getOriginalPacketsSent();
-                int retx = prev.stats().getRetransmissions();
-                double observedRetxRate = (orig + retx) > 0 ? (double) retx / (orig + retx) : 0.0;
-                metrics = freshProbe.blendWithObservedLoss(observedRetxRate);
+            // 2. Send FILE metadata handshake reliably
+            String safeName = fileName.replace(":", "_");
+            String fileHeader = "FILE:" + safeName + ":" + totalBytes + ":" + sha256;
+            sendControlAndWaitAck(nextCtrlSeq--, fileHeader, Math.max(150, metrics.getRecommendedTimeoutMs()));
+            emitProgress(0, totalBytes, null);
+
+            // 3. Stream segments, adapting via passive in-band telemetry between segments
+            long remaining = totalBytes;
+            int segmentIndex = 0;
+            RdtProtocol previousProtocol = null;
+
+            if (totalBytes == 0) {
+                ProtocolSelector.Decision decision = chooseDecision(metrics, 0);
+                String segCmd = "SEG:" + segmentIndex + ":" + decision.protocol().name() + ":" + decision.windowSize();
+                sendControlAndWaitAck(nextCtrlSeq--, segCmd, decision.timeoutMs());
+
+                RdtSender sender = RdtFactory.createSender(decision.protocol(), telemetryLayer, decision.windowSize(), decision.timeoutMs());
+                activeProtocol = decision.protocol();
+                activeSegmentStats = sender.getStats();
+                sender.sendData(new byte[0]);
+                sender.finish();
+                activeSegmentStats = null;
+                segmentLogs.add(new SegmentLog(segmentIndex, 0, decision.protocol(), decision.windowSize(),
+                        decision.timeoutMs(), decision.reason(), sender.getStats(), metrics));
             }
 
-            ProtocolSelector.Decision decision = chooseDecision(metrics, len);
-            if (previousProtocol == null) {
-                log(String.format("[AdaptiveSender] Seg %d (%d B): Selected %s (win=%d, rto=%dms) [%s]",
-                        segmentIndex, len, decision.protocol(), decision.windowSize(), decision.timeoutMs(), decision.reason()));
-            } else if (previousProtocol != decision.protocol()) {
-                log(String.format("[AdaptiveSender] Seg %d (%d B): SWITCH %s -> %s | %s [%s]",
-                        segmentIndex, len, previousProtocol, decision.protocol(), metrics, decision.reason()));
-            } else {
-                log(String.format("[AdaptiveSender] Seg %d (%d B): Keeping %s | %s",
-                        segmentIndex, len, decision.protocol(), metrics));
+            byte[] readBuf = new byte[(int) Math.min(effectiveSegmentBytes, Math.max(1L, totalBytes))];
+            while (remaining > 0) {
+                int targetLen = (int) Math.min(effectiveSegmentBytes, remaining);
+                int len = readFully(in, readBuf, targetLen);
+                if (len <= 0) {
+                    break;
+                }
+                byte[] chunk = (len == readBuf.length) ? readBuf : Arrays.copyOf(readBuf, len);
+
+                if (segmentIndex > 0) {
+                    // Derive updated RTT, jitter, and loss passively from the just-completed segment
+                    SegmentLog prev = segmentLogs.get(segmentLogs.size() - 1);
+                    int orig = prev.stats().getOriginalPacketsSent();
+                    int retx = prev.stats().getRetransmissions();
+                    double observedRetxRate = (orig + retx) > 0 ? (double) retx / (orig + retx) : 0.0;
+                    metrics = telemetryLayer.buildMetrics(metrics, observedRetxRate);
+                }
+
+                ProtocolSelector.Decision decision = chooseDecision(metrics, len);
+                if (previousProtocol == null) {
+                    log(String.format("[AdaptiveSender] Seg %d (%s): Selected %s (win=%d, rto=%dms) [%s]",
+                            segmentIndex, RdtUtils.formatBytes(len), decision.protocol(), decision.windowSize(), decision.timeoutMs(), decision.reason()));
+                } else if (previousProtocol != decision.protocol()) {
+                    log(String.format("[AdaptiveSender] Seg %d (%s): SWITCH %s -> %s | %s [%s]",
+                            segmentIndex, RdtUtils.formatBytes(len), previousProtocol, decision.protocol(), metrics, decision.reason()));
+                } else if (segmentIndex % 10 == 0 || totalBytes <= 1024 * 1024) {
+                    log(String.format("[AdaptiveSender] Seg %d (%s): Keeping %s | %s",
+                            segmentIndex, RdtUtils.formatBytes(len), decision.protocol(), metrics));
+                }
+                previousProtocol = decision.protocol();
+
+                telemetryLayer.beginSegment(decision.protocol());
+                String segCmd = "SEG:" + segmentIndex + ":" + decision.protocol().name() + ":" + decision.windowSize();
+                sendControlAndWaitAck(nextCtrlSeq--, segCmd, Math.max(120, decision.timeoutMs()));
+
+                RdtSender sender = RdtFactory.createSender(decision.protocol(), telemetryLayer, decision.windowSize(), decision.timeoutMs());
+                activeProtocol = decision.protocol();
+                activeSegmentStats = sender.getStats();
+                sender.sendData(chunk);
+                sender.finish();
+                activeSegmentStats = null;
+
+                completedSegmentBytes += len;
+                emitProgress(completedSegmentBytes, totalBytes, decision.protocol());
+
+                segmentLogs.add(new SegmentLog(segmentIndex, len, decision.protocol(), decision.windowSize(),
+                        decision.timeoutMs(), decision.reason(), sender.getStats(), metrics));
+
+                remaining -= len;
+                segmentIndex++;
             }
-            previousProtocol = decision.protocol();
 
-            String segCmd = "SEG:" + segmentIndex + ":" + decision.protocol().name() + ":" + decision.windowSize();
-            sendControlAndWaitAck(nextCtrlSeq--, segCmd, Math.max(120, decision.timeoutMs()));
+            // 4. Send DONE handshake
+            String doneCmd = "DONE:" + segmentIndex;
+            sendControlAndWaitAck(nextCtrlSeq--, doneCmd, Math.max(150, metrics.getRecommendedTimeoutMs()));
+            emitProgress(totalBytes, totalBytes, activeProtocol);
 
-            RdtSender sender = RdtFactory.createSender(decision.protocol(), layer, decision.windowSize(), decision.timeoutMs());
-            sender.sendData(chunk);
-            sender.finish();
+            long durationMs = Math.max(1, System.currentTimeMillis() - transferStart);
+            double throughputKBps = (totalBytes / 1024.0) / (durationMs / 1000.0);
 
-            segmentLogs.add(new SegmentLog(segmentIndex, len, decision.protocol(), decision.windowSize(),
-                    decision.timeoutMs(), decision.reason(), sender.getStats(), metrics));
-
-            offset += len;
-            segmentIndex++;
+            return new Report(fileName, totalBytes, durationMs, throughputKBps, sha256, segmentLogs);
+        } finally {
+            activeSegmentStats = null;
+            if (progressTicker != null) {
+                progressTicker.shutdownNow();
+            }
         }
+    }
 
-        // 4. Send DONE handshake
-        String doneCmd = "DONE:" + segmentIndex;
-        sendControlAndWaitAck(nextCtrlSeq--, doneCmd, Math.max(150, metrics.getRecommendedTimeoutMs()));
-
-        long durationMs = Math.max(1, System.currentTimeMillis() - transferStart);
-        double throughputKBps = (data.length / 1024.0) / (durationMs / 1000.0);
-
-        return new Report(fileName, data.length, durationMs, throughputKBps, sha256, segmentLogs);
+    private static int readFully(InputStream in, byte[] buf, int targetLen) throws Exception {
+        int totalRead = 0;
+        while (totalRead < targetLen) {
+            int n = in.read(buf, totalRead, targetLen - totalRead);
+            if (n < 0) {
+                break;
+            }
+            totalRead += n;
+        }
+        return totalRead;
     }
 
     private ProtocolSelector.Decision chooseDecision(NetworkMetrics metrics, int chunkBytes) {
         if (forcedProtocol != null) {
-            return new ProtocolSelector.Decision(forcedProtocol, 8, metrics.getRecommendedTimeoutMs(), "user-forced protocol");
+            int win = metrics.getAvgRttMs() >= 15.0 ? 64 : 32;
+            return new ProtocolSelector.Decision(forcedProtocol, win, metrics.getRecommendedTimeoutMs(), "user-forced protocol");
         }
         return ProtocolSelector.select(metrics, chunkBytes);
     }
@@ -157,12 +269,27 @@ public class AdaptiveTransferSender {
     private void sendControlAndWaitAck(int ctrlSeq, String command, long timeoutMs) throws Exception {
         Packet syn = Packet.createSyn(ctrlSeq, command.getBytes(StandardCharsets.UTF_8));
         TransferStats dummyStats = new TransferStats();
-        RdtUtils.sendReliablyStopAndWait(layer, syn, Math.max(100, timeoutMs), 25, dummyStats);
+        RdtUtils.sendReliablyStopAndWait(telemetryLayer, syn, Math.max(100, timeoutMs), 25, dummyStats);
     }
 
     private static String sha256Hex(byte[] data) throws Exception {
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        byte[] hash = digest.digest(data);
+        return digestToHex(digest.digest(data));
+    }
+
+    private static String sha256FileHex(Path filePath) throws Exception {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        byte[] buf = new byte[64 * 1024];
+        try (InputStream in = Files.newInputStream(filePath)) {
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                digest.update(buf, 0, n);
+            }
+        }
+        return digestToHex(digest.digest());
+    }
+
+    private static String digestToHex(byte[] hash) {
         StringBuilder sb = new StringBuilder();
         for (byte b : hash) {
             sb.append(String.format("%02x", b));

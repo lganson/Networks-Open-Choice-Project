@@ -1,22 +1,32 @@
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /**
  * Adaptive file/data transfer receiver that responds to network probes,
- * accepts dynamic per-segment protocol switches from AdaptiveTransferSender,
- * reassembles the file, and verifies SHA-256 integrity.
+ * switches RDT receivers dynamically per segment, streams received bytes
+ * directly to disk when saving to a directory, and verifies SHA-256 integrity.
  */
 public class AdaptiveTransferReceiver {
 
     public record Result(
             String fileName,
             byte[] data,
+            long totalBytes,
+            Path savedFile,
             String expectedSha256,
             String actualSha256,
             boolean integrityPassed,
@@ -27,6 +37,12 @@ public class AdaptiveTransferReceiver {
     private final long segmentLingerMs;
     private final boolean verbose;
     private final Consumer<String> logger;
+    private volatile TransferProgressListener progressListener;
+
+    private volatile long completedSegmentBytes = 0;
+    private volatile long expectedTotalBytes = 0;
+    private volatile TransferStats activeSegmentStats = null;
+    private volatile RdtProtocol activeProtocol = null;
 
     public AdaptiveTransferReceiver(TransmissionLayer layer) {
         this(layer, 60, true, System.out::println);
@@ -43,106 +59,195 @@ public class AdaptiveTransferReceiver {
         this.logger = logger != null ? logger : System.out::println;
     }
 
+    public void setProgressListener(TransferProgressListener progressListener) {
+        this.progressListener = progressListener;
+    }
+
     private void log(String msg) {
         if (verbose) {
             logger.accept(msg);
         }
     }
 
+    private void emitProgress(long bytesDone, long total, RdtProtocol protocol) {
+        TransferProgressListener listener = this.progressListener;
+        if (listener != null) {
+            listener.onProgress(bytesDone, total, protocol);
+        }
+    }
+
+    /**
+     * Receives transfer into memory (suitable for tests and small payloads).
+     */
     public Result receive() throws Exception {
+        return receiveInternal(null);
+    }
+
+    /**
+     * Streams received segments directly to disk inside outputDir (constant memory for large files).
+     */
+    public Result receiveToDirectory(Path outputDir) throws Exception {
+        Files.createDirectories(outputDir);
+        return receiveInternal(outputDir);
+    }
+
+    private Result receiveInternal(Path outputDir) throws Exception {
         String fileName = "received_file";
         String expectedSha256 = "";
-        ByteArrayOutputStream assembled = new ByteArrayOutputStream();
+        Path savedFile = null;
+        OutputStream fileOut = null;
+        ByteArrayOutputStream memoryOut = (outputDir == null) ? new ByteArrayOutputStream() : null;
+        MessageDigest shaDigest = MessageDigest.getInstance("SHA-256");
+
         List<RdtProtocol> protocolsUsed = new ArrayList<>();
         Set<Integer> handledCtrlSeqs = new HashSet<>();
         RdtProtocol lastProtocol = null;
 
-        while (true) {
-            controlLayer.setInSegment(false);
-            Packet pkt = controlLayer.receive(0);
-            if (pkt == null) {
-                break;
-            }
-            if (!pkt.isValid()) {
-                continue;
-            }
+        completedSegmentBytes = 0;
+        expectedTotalBytes = 0;
+        activeSegmentStats = null;
+        activeProtocol = null;
 
-            // Echo any live network probe immediately
-            if (NetworkProber.isProbePacket(pkt)) {
-                controlLayer.send(Packet.createAck(pkt.getSeqNum()));
-                continue;
-            }
-
-            // Ignore late FIN packets from an already-completed segment
-            if (pkt.getType() == Packet.Type.FIN && pkt.getSeqNum() >= 0) {
-                int ackNum = (lastProtocol == RdtProtocol.TCP_LIKE) ? pkt.getSeqNum() + 1 : pkt.getSeqNum();
-                controlLayer.send(Packet.createAck(ackNum));
-                continue;
-            }
-
-            if (pkt.getType() != Packet.Type.SYN) {
-                continue;
-            }
-
-            int ctrlSeq = pkt.getSeqNum();
-            controlLayer.send(Packet.createAck(ctrlSeq));
-
-            // Duplicate control SYN (e.g., previous ACK was dropped): already handled
-            if (!handledCtrlSeqs.add(ctrlSeq)) {
-                continue;
-            }
-
-            String cmd = new String(pkt.getPayload(), StandardCharsets.UTF_8);
-            if (cmd.startsWith("FILE:")) {
-                String[] parts = cmd.split(":", 4);
-                fileName = parts[1];
-                expectedSha256 = parts.length >= 4 ? parts[3] : "";
-                log(String.format("[AdaptiveReceiver] Incoming transfer '%s' (%s bytes)",
-                        fileName, parts.length >= 3 ? parts[2] : "?"));
-            } else if (cmd.startsWith("SEG:")) {
-                String[] parts = cmd.split(":", 4);
-                int segIdx = Integer.parseInt(parts[1]);
-                RdtProtocol protocol = RdtProtocol.valueOf(parts[2]);
-                int windowSize = Integer.parseInt(parts[3]);
-                lastProtocol = protocol;
-                protocolsUsed.add(protocol);
-
-                log(String.format("[AdaptiveReceiver] Segment %d using %s (win=%d)",
-                        segIdx, protocol, windowSize));
-
-                controlLayer.setActiveCtrlSeq(ctrlSeq);
-                controlLayer.setInSegment(true);
-                RdtReceiver receiver = RdtFactory.createReceiver(protocol, controlLayer, windowSize, segmentLingerMs);
-                byte[] segmentBytes = receiver.receiveData();
-                controlLayer.setInSegment(false);
-
-                assembled.writeBytes(segmentBytes);
-            } else if (cmd.startsWith("DONE:")) {
-                // Linger briefly in case the final DONE-ACK was dropped
-                long lingerEnd = System.currentTimeMillis() + Math.max(100, segmentLingerMs);
-                while (true) {
-                    long rem = lingerEnd - System.currentTimeMillis();
-                    if (rem <= 0) break;
-                    Packet extra = controlLayer.receive(rem);
-                    if (extra == null) break;
-                    if (extra.isValid() && extra.getType() == Packet.Type.SYN) {
-                        controlLayer.send(Packet.createAck(extra.getSeqNum()));
-                    }
+        ScheduledExecutorService progressTicker = null;
+        if (progressListener != null) {
+            progressTicker = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "receiver-progress-ticker");
+                t.setDaemon(true);
+                return t;
+            });
+            progressTicker.scheduleAtFixedRate(() -> {
+                long total = expectedTotalBytes;
+                if (total <= 0) {
+                    return;
                 }
-                break;
-            }
+                TransferStats st = activeSegmentStats;
+                long inSeg = st != null ? st.getTotalBytesTransferred() : 0;
+                long done = Math.min(total, completedSegmentBytes + inSeg);
+                emitProgress(done, total, activeProtocol);
+            }, 100, 100, TimeUnit.MILLISECONDS);
         }
 
-        byte[] data = assembled.toByteArray();
-        String actualSha256 = sha256Hex(data);
-        boolean ok = expectedSha256.isEmpty() || expectedSha256.equals(actualSha256);
+        try {
+            while (true) {
+                controlLayer.setInSegment(false);
+                Packet pkt = controlLayer.receive(0);
+                if (pkt == null) {
+                    break;
+                }
+                if (!pkt.isValid()) {
+                    continue;
+                }
 
-        return new Result(fileName, data, expectedSha256, actualSha256, ok, protocolsUsed);
+                // Echo any live network probe immediately
+                if (NetworkProber.isProbePacket(pkt)) {
+                    controlLayer.send(Packet.createAck(pkt.getSeqNum()));
+                    continue;
+                }
+
+                // Ignore late FIN packets from an already-completed segment
+                if (pkt.getType() == Packet.Type.FIN && pkt.getSeqNum() >= 0) {
+                    int ackNum = (lastProtocol == RdtProtocol.TCP_LIKE) ? pkt.getSeqNum() + 1 : pkt.getSeqNum();
+                    controlLayer.send(Packet.createAck(ackNum));
+                    continue;
+                }
+
+                if (pkt.getType() != Packet.Type.SYN) {
+                    continue;
+                }
+
+                int ctrlSeq = pkt.getSeqNum();
+                controlLayer.send(Packet.createAck(ctrlSeq));
+
+                // Duplicate control SYN (e.g., previous ACK was dropped): already handled
+                if (!handledCtrlSeqs.add(ctrlSeq)) {
+                    continue;
+                }
+
+                String cmd = new String(pkt.getPayload(), StandardCharsets.UTF_8);
+                if (cmd.startsWith("FILE:")) {
+                    String[] parts = cmd.split(":", 4);
+                    fileName = parts[1];
+                    expectedTotalBytes = parts.length >= 3 ? Long.parseLong(parts[2]) : 0;
+                    expectedSha256 = parts.length >= 4 ? parts[3] : "";
+                    if (outputDir != null && fileOut == null) {
+                        Path safeName = Paths.get(fileName).getFileName();
+                        savedFile = outputDir.resolve(safeName);
+                        fileOut = new BufferedOutputStream(Files.newOutputStream(savedFile), 256 * 1024);
+                    }
+                    log(String.format("[AdaptiveReceiver] Incoming transfer '%s' (%s)",
+                            fileName, RdtUtils.formatBytes(expectedTotalBytes)));
+                    emitProgress(0, expectedTotalBytes, null);
+                } else if (cmd.startsWith("SEG:")) {
+                    String[] parts = cmd.split(":", 4);
+                    int segIdx = Integer.parseInt(parts[1]);
+                    RdtProtocol protocol = RdtProtocol.valueOf(parts[2]);
+                    int windowSize = Integer.parseInt(parts[3]);
+                    lastProtocol = protocol;
+                    protocolsUsed.add(protocol);
+
+                    if (segIdx % 10 == 0 || expectedTotalBytes <= 1024 * 1024) {
+                        log(String.format("[AdaptiveReceiver] Segment %d using %s (win=%d)",
+                                segIdx, protocol, windowSize));
+                    }
+
+                    controlLayer.setActiveCtrlSeq(ctrlSeq);
+                    controlLayer.setInSegment(true);
+                    RdtReceiver receiver = RdtFactory.createReceiver(protocol, controlLayer, windowSize, segmentLingerMs);
+                    activeProtocol = protocol;
+                    activeSegmentStats = receiver.getStats();
+                    byte[] segmentBytes = receiver.receiveData();
+                    activeSegmentStats = null;
+                    controlLayer.setInSegment(false);
+
+                    shaDigest.update(segmentBytes);
+                    if (fileOut != null) {
+                        fileOut.write(segmentBytes);
+                    } else if (memoryOut != null) {
+                        memoryOut.writeBytes(segmentBytes);
+                    }
+                    completedSegmentBytes += segmentBytes.length;
+                    emitProgress(completedSegmentBytes, Math.max(expectedTotalBytes, completedSegmentBytes), protocol);
+                } else if (cmd.startsWith("DONE:")) {
+                    emitProgress(completedSegmentBytes, Math.max(expectedTotalBytes, completedSegmentBytes), activeProtocol);
+                    // Linger briefly in case the final DONE-ACK was dropped
+                    long lingerEnd = System.currentTimeMillis() + Math.max(100, segmentLingerMs);
+                    while (true) {
+                        long rem = lingerEnd - System.currentTimeMillis();
+                        if (rem <= 0) break;
+                        Packet extra = controlLayer.receive(rem);
+                        if (extra == null) break;
+                        if (extra.isValid() && extra.getType() == Packet.Type.SYN) {
+                            controlLayer.send(Packet.createAck(extra.getSeqNum()));
+                        }
+                    }
+                    break;
+                }
+            }
+
+            if (fileOut != null) {
+                fileOut.flush();
+            }
+
+            byte[] data = (memoryOut != null) ? memoryOut.toByteArray() : new byte[0];
+            String actualSha256 = digestToHex(shaDigest.digest());
+            boolean ok = expectedSha256.isEmpty() || expectedSha256.equals(actualSha256);
+
+            return new Result(fileName, data, completedSegmentBytes, savedFile, expectedSha256, actualSha256, ok, protocolsUsed);
+        } finally {
+            activeSegmentStats = null;
+            if (fileOut != null) {
+                try {
+                    fileOut.close();
+                } catch (Exception ignored) {
+                }
+            }
+            if (progressTicker != null) {
+                progressTicker.shutdownNow();
+            }
+        }
     }
 
-    private static String sha256Hex(byte[] data) throws Exception {
-        MessageDigest digest = MessageDigest.getInstance("SHA-256");
-        byte[] hash = digest.digest(data);
+    private static String digestToHex(byte[] hash) {
         StringBuilder sb = new StringBuilder();
         for (byte b : hash) {
             sb.append(String.format("%02x", b));
@@ -220,6 +325,11 @@ public class AdaptiveTransferReceiver {
                 }
                 return pkt;
             }
+        }
+
+        @Override
+        public Packet pollNow() throws Exception {
+            return receive(1);
         }
 
         @Override
