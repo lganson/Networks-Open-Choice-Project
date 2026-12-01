@@ -92,6 +92,7 @@ public class NackSender implements RdtSender {
         }
         Packet fin = Packet.createFin(nextSeqStart);
         int finAttempts = 0;
+        int silentTimeouts = 0;
 
         while (true) {
             if (finAttempts == 0) {
@@ -142,8 +143,12 @@ public class NackSender implements RdtSender {
             }
 
             finAttempts++;
-            int limit = maxRetries > 0 ? Math.max(maxRetries, RdtUtils.DEFAULT_MAX_FIN_RETRIES) : RdtUtils.DEFAULT_MAX_FIN_RETRIES;
-            if (finAttempts >= limit) {
+            if (receivedAnyNack) {
+                silentTimeouts = 0;
+            } else {
+                silentTimeouts++;
+            }
+            if (silentTimeouts >= RdtUtils.DEFAULT_MAX_FIN_RETRIES || (maxRetries > 0 && finAttempts >= maxRetries)) {
                 sentPackets.clear();
                 lastRetxTime.clear();
                 stats.finish();
