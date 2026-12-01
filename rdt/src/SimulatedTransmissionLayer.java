@@ -12,7 +12,7 @@ public class SimulatedTransmissionLayer implements TransmissionLayer {
     private volatile SimulatedTransmissionLayer peer;
 
     public SimulatedTransmissionLayer(NetworkConditions conditions) {
-        this(conditions, Executors.newScheduledThreadPool(2), true);
+        this(conditions, Executors.newSingleThreadScheduledExecutor(), true);
     }
 
     public SimulatedTransmissionLayer(NetworkConditions conditions, ScheduledExecutorService scheduler, boolean ownsScheduler) {
@@ -135,7 +135,7 @@ public class SimulatedTransmissionLayer implements TransmissionLayer {
      * Factory to create two connected simulated endpoints (e.g. Sender and Receiver).
      */
     public static Pair createConnectedPair(NetworkConditions forwardConditions, NetworkConditions reverseConditions) {
-        ScheduledExecutorService sharedScheduler = Executors.newScheduledThreadPool(4);
+        ScheduledExecutorService sharedScheduler = Executors.newSingleThreadScheduledExecutor();
         SimulatedTransmissionLayer sender = new SimulatedTransmissionLayer(forwardConditions, sharedScheduler, false);
         SimulatedTransmissionLayer receiver = new SimulatedTransmissionLayer(reverseConditions, sharedScheduler, false);
 
