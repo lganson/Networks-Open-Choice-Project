@@ -105,6 +105,11 @@ public class NetworkTransmissionLayer implements TransmissionLayer {
         return destinationPort;
     }
 
+    public void resetPeer() {
+        this.destinationAddress = null;
+        this.destinationPort = -1;
+    }
+
     @Override
     public void close() {
         if (socket != null && !socket.isClosed()) {
