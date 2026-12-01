@@ -1,0 +1,113 @@
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.Arrays;
+
+/**
+ * CLI File Transfer Client for transferring files over UDP (e.g., localhost, LAN, or Tailscale)
+ * using either live adaptive protocol switching (AUTO) or a manually pinned RDT protocol.
+ *
+ * Usage:
+ *   Receiver: java -cp bin FileTransferClient receive <listenPort> <outputDir>
+ *   Sender:   java -cp bin FileTransferClient send <destHost> <destPort> <filePath> [AUTO|STOP_AND_WAIT|GO_BACK_N|SELECTIVE_REPEAT|HYBRID_FEC_SR|NACK_BASED|RBUDP|TCP_LIKE] [segmentKB]
+ */
+public class FileTransferClient {
+
+    public static void main(String[] args) throws Exception {
+        if (args.length < 1) {
+            printUsage();
+            return;
+        }
+
+        String mode = args[0].toLowerCase();
+        switch (mode) {
+            case "receive" -> runReceiver(args);
+            case "send" -> runSender(args);
+            default -> {
+                System.err.println("Unknown mode: " + mode);
+                printUsage();
+            }
+        }
+    }
+
+    private static void runReceiver(String[] args) throws Exception {
+        if (args.length < 3) {
+            printUsage();
+            return;
+        }
+        int listenPort = Integer.parseInt(args[1]);
+        Path outputDir = Paths.get(args[2]);
+        Files.createDirectories(outputDir);
+
+        System.out.printf("Listening for UDP file transfer on port %d (output dir: %s)...%n",
+                listenPort, outputDir.toAbsolutePath());
+
+        try (NetworkTransmissionLayer layer = new NetworkTransmissionLayer(listenPort)) {
+            AdaptiveTransferReceiver receiver = new AdaptiveTransferReceiver(layer, 100, true);
+            AdaptiveTransferReceiver.Result result = receiver.receive();
+
+            Path safeFileName = Paths.get(result.fileName()).getFileName();
+            Path outFile = outputDir.resolve(safeFileName);
+            Files.write(outFile, result.data());
+
+            System.out.println("\n=== Receive Complete ===");
+            System.out.printf("Saved File:       %s (%d bytes)%n", outFile.toAbsolutePath(), result.data().length);
+            System.out.printf("Peer:             %s:%d%n", layer.getDestinationAddress(), layer.getDestinationPort());
+            System.out.printf("Protocols Used:   %s%n", result.segmentProtocols());
+            System.out.printf("SHA-256 Match:    %s (%s)%n",
+                    result.integrityPassed() ? "PASS" : "FAIL",
+                    result.actualSha256());
+        }
+    }
+
+    private static void runSender(String[] args) throws Exception {
+        if (args.length < 4) {
+            printUsage();
+            return;
+        }
+        String destHost = args[1];
+        int destPort = Integer.parseInt(args[2]);
+        Path filePath = Paths.get(args[3]);
+
+        RdtProtocol forcedProtocol = null;
+        if (args.length >= 5 && !"AUTO".equalsIgnoreCase(args[4])) {
+            forcedProtocol = RdtProtocol.valueOf(args[4].toUpperCase());
+        }
+
+        int segmentBytes = AdaptiveTransferSender.DEFAULT_SEGMENT_BYTES;
+        if (args.length >= 6) {
+            segmentBytes = Integer.parseInt(args[5]) * 1024;
+        }
+
+        byte[] data = Files.readAllBytes(filePath);
+        String fileName = filePath.getFileName().toString();
+
+        System.out.printf("Sending '%s' (%d bytes) to %s:%d | Mode: %s | Segment Size: %d KB%n",
+                fileName, data.length, destHost, destPort,
+                forcedProtocol == null ? "ADAPTIVE (AUTO)" : forcedProtocol,
+                segmentBytes / 1024);
+
+        try (NetworkTransmissionLayer layer = new NetworkTransmissionLayer(0, destHost, destPort)) {
+            AdaptiveTransferSender sender = new AdaptiveTransferSender(layer, segmentBytes, forcedProtocol, true);
+            AdaptiveTransferSender.Report report = sender.send(fileName, data);
+
+            System.out.println("\n=== Transfer Report ===");
+            System.out.printf("Total Duration:   %d ms%n", report.totalDurationMs());
+            System.out.printf("Throughput:       %.2f KB/s%n", report.overallThroughputKBps());
+            System.out.printf("SHA-256:          %s%n", report.sha256Hex());
+            System.out.printf("Segments Sent:    %d%n", report.segments().size());
+            for (var seg : report.segments()) {
+                System.out.printf("  Seg %d | %6d B | %-18s | Retx: %2d | %s%n",
+                        seg.segmentIndex(), seg.bytes(), seg.protocol().getDisplayName(),
+                        seg.stats().getRetransmissions(), seg.reason());
+            }
+        }
+    }
+
+    private static void printUsage() {
+        System.out.println("Usage:");
+        System.out.println("  Receive: java -cp bin FileTransferClient receive <listenPort> <outputDir>");
+        System.out.println("  Send:    java -cp bin FileTransferClient send <destHost> <destPort> <filePath> [AUTO|<protocol>] [segmentKB]");
+        System.out.println("  Protocols: AUTO, " + Arrays.toString(RdtProtocol.values()));
+    }
+}
