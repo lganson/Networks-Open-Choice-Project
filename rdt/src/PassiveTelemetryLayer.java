@@ -93,20 +93,20 @@ public class PassiveTelemetryLayer implements TransmissionLayer {
         }
 
         // Check DATA RTT (respecting Karn's algorithm)
+        int sampleKey = ackNum;
         if (activeProtocol == RdtProtocol.TCP_LIKE) {
             if (lastTcpAck != -1 && ackNum == lastTcpAck + 1) {
-                int seq = ackNum - 1;
-                Long t0 = dataSentAt.remove(seq);
-                if (t0 != null && !retransmittedData.contains(seq)) {
-                    rttSamples.add(Math.max(1L, now - t0));
-                }
+                sampleKey = ackNum - 1;
+            } else {
+                sampleKey = -1;
             }
             if (ackNum > lastTcpAck) {
                 lastTcpAck = ackNum;
             }
-        } else {
-            Long t0 = dataSentAt.remove(ackNum);
-            if (t0 != null && !retransmittedData.contains(ackNum)) {
+        }
+        if (sampleKey >= 0) {
+            Long t0 = dataSentAt.remove(sampleKey);
+            if (t0 != null && !retransmittedData.contains(sampleKey)) {
                 rttSamples.add(Math.max(1L, now - t0));
             }
         }

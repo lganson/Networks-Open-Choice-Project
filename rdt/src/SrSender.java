@@ -83,23 +83,57 @@ public class SrSender implements RdtSender {
                     if (!response.isValid()) {
                         stats.recordCorruptedPacketReceived();
                     } else if (response.getType() == Packet.Type.ACK) {
-                        int ackNum = response.getAckNum();
-                        if (ackNum >= base && ackNum < nextToSend) {
-                            if (acked.contains(ackNum)) {
-                                stats.recordDuplicateAck();
-                            } else {
-                                acked.add(ackNum);
-                                sendTimes.remove(ackNum);
-                                retryCounts.remove(ackNum);
-                                stats.addBytesTransferred(packets.get(ackNum - startSeq).getPayload().length);
+                        if (response.isSackAck()) {
+                            int cumWatermark = response.getAckNum();
+                            int mask31 = response.getSackMask31();
 
-                                while (acked.contains(base)) {
-                                    acked.remove(base);
-                                    base++;
+                            if (cumWatermark >= base) {
+                                int limit = Math.min(cumWatermark, nextToSend - 1);
+                                for (int s = base; s <= limit; s++) {
+                                    if (acked.add(s)) {
+                                        sendTimes.remove(s);
+                                        retryCounts.remove(s);
+                                        stats.addBytesTransferred(packets.get(s - startSeq).getPayload().length);
+                                    }
+                                }
+                            } else if (mask31 == 0) {
+                                stats.recordDuplicateAck();
+                            }
+
+                            for (int i = 0; i < 31; i++) {
+                                if ((mask31 & (1 << i)) != 0) {
+                                    int sackSeq = cumWatermark + 2 + i;
+                                    if (sackSeq >= base && sackSeq < nextToSend && acked.add(sackSeq)) {
+                                        sendTimes.remove(sackSeq);
+                                        retryCounts.remove(sackSeq);
+                                        stats.addBytesTransferred(packets.get(sackSeq - startSeq).getPayload().length);
+                                    }
                                 }
                             }
-                        } else if (ackNum < base) {
-                            stats.recordDuplicateAck();
+
+                            while (acked.contains(base)) {
+                                acked.remove(base);
+                                base++;
+                            }
+                        } else {
+                            int ackNum = response.getAckNum();
+                            if (ackNum >= base && ackNum < nextToSend) {
+                                if (acked.contains(ackNum)) {
+                                    stats.recordDuplicateAck();
+                                } else {
+                                    acked.add(ackNum);
+                                    sendTimes.remove(ackNum);
+                                    retryCounts.remove(ackNum);
+                                    stats.addBytesTransferred(packets.get(ackNum - startSeq).getPayload().length);
+
+                                    while (acked.contains(base)) {
+                                        acked.remove(base);
+                                        base++;
+                                    }
+                                }
+                            } else if (ackNum < base) {
+                                stats.recordDuplicateAck();
+                            }
                         }
                     }
                 }
