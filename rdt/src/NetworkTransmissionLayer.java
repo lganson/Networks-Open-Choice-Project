@@ -2,38 +2,38 @@ import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
-import java.net.SocketTimeoutException;
 import java.nio.BufferUnderflowException;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Real UDP implementation of TransmissionLayer using DatagramSocket.
- * Supports both client mode (known destination host/port) and server/listener
- * mode (learns peer address and port from the first received datagram).
+ * Uses a dedicated background reader thread pushing packets into a BlockingQueue
+ * to eliminate per-packet setSoTimeout syscalls and enable true 0ms pollNow().
  */
 public class NetworkTransmissionLayer implements TransmissionLayer {
+    private static final Packet POISON_PILL = Packet.createFin(-999_999);
+
     private final DatagramSocket socket;
     private volatile InetAddress destinationAddress;
     private volatile int destinationPort;
-    private final byte[] receiveBuffer = new byte[Packet.MAX_PACKET_SIZE + 64];
+    private final BlockingQueue<Packet> incomingQueue = new LinkedBlockingQueue<>();
+    private final Thread readerThread;
+    private volatile boolean closed = false;
 
     /**
      * Listener constructor: binds to localPort and learns peer address/port on first receive.
      */
     public NetworkTransmissionLayer(int localPort) throws IOException {
-        this.socket = new DatagramSocket(localPort);
-        configureSocketBuffers(this.socket);
-        this.destinationAddress = null;
-        this.destinationPort = -1;
+        this(new DatagramSocket(localPort), null, -1);
     }
 
     /**
      * Client constructor: binds to localPort (0 for ephemeral) and targets destinationHost:destinationPort.
      */
     public NetworkTransmissionLayer(int localPort, String destinationHost, int destinationPort) throws IOException {
-        this.socket = new DatagramSocket(localPort);
-        configureSocketBuffers(this.socket);
-        this.destinationAddress = InetAddress.getByName(destinationHost);
-        this.destinationPort = destinationPort;
+        this(new DatagramSocket(localPort), InetAddress.getByName(destinationHost), destinationPort);
     }
 
     public NetworkTransmissionLayer(DatagramSocket socket, InetAddress destinationAddress, int destinationPort) {
@@ -41,6 +41,9 @@ public class NetworkTransmissionLayer implements TransmissionLayer {
         configureSocketBuffers(this.socket);
         this.destinationAddress = destinationAddress;
         this.destinationPort = destinationPort;
+        this.readerThread = new Thread(this::readLoop, "udp-reader-" + socket.getLocalPort());
+        this.readerThread.setDaemon(true);
+        this.readerThread.start();
     }
 
     private static void configureSocketBuffers(DatagramSocket sock) {
@@ -50,6 +53,34 @@ public class NetworkTransmissionLayer implements TransmissionLayer {
             sock.setSendBufferSize(4 * 1024 * 1024);
         } catch (Exception ignored) {
         }
+    }
+
+    private void readLoop() {
+        byte[] receiveBuffer = new byte[Packet.MAX_PACKET_SIZE + 64];
+        DatagramPacket datagram = new DatagramPacket(receiveBuffer, receiveBuffer.length);
+        while (!closed && !socket.isClosed()) {
+            try {
+                datagram.setLength(receiveBuffer.length);
+                socket.receive(datagram);
+
+                if (destinationAddress == null) {
+                    destinationAddress = datagram.getAddress();
+                    destinationPort = datagram.getPort();
+                }
+
+                Packet pkt = Packet.fromBytes(datagram.getData(), datagram.getLength());
+                incomingQueue.offer(pkt);
+            } catch (IllegalArgumentException | BufferUnderflowException e) {
+                // Malformed/truncated datagram: ignore and continue reading
+            } catch (IOException e) {
+                if (!closed && !socket.isClosed()) {
+                    // Transient socket error; exit only if closed
+                    continue;
+                }
+                break;
+            }
+        }
+        incomingQueue.offer(POISON_PILL);
     }
 
     @Override
@@ -63,38 +94,23 @@ public class NetworkTransmissionLayer implements TransmissionLayer {
     }
 
     @Override
-    public Packet receive(long timeoutMs) throws IOException {
-        long deadline = timeoutMs > 0 ? System.currentTimeMillis() + timeoutMs : 0;
-        while (true) {
-            int soTimeout = 0;
-            if (timeoutMs > 0) {
-                long remaining = deadline - System.currentTimeMillis();
-                if (remaining <= 0) {
-                    return null;
-                }
-                soTimeout = (int) Math.min(remaining, Integer.MAX_VALUE);
-            }
-
-            try {
-                socket.setSoTimeout(soTimeout);
-                DatagramPacket datagram = new DatagramPacket(receiveBuffer, receiveBuffer.length);
-                socket.receive(datagram);
-
-                if (destinationAddress == null) {
-                    destinationAddress = datagram.getAddress();
-                    destinationPort = datagram.getPort();
-                }
-
-                return Packet.fromBytes(datagram.getData(), datagram.getLength());
-            } catch (SocketTimeoutException e) {
-                return null;
-            } catch (IllegalArgumentException | BufferUnderflowException e) {
-                // Malformed/truncated UDP datagram: ignore and keep waiting up to remaining timeout
-                if (timeoutMs > 0 && System.currentTimeMillis() >= deadline) {
-                    return null;
-                }
-            }
+    public Packet receive(long timeoutMs) throws InterruptedException {
+        if (closed && incomingQueue.isEmpty()) {
+            return null;
         }
+        Packet pkt = (timeoutMs <= 0)
+                ? incomingQueue.take()
+                : incomingQueue.poll(timeoutMs, TimeUnit.MILLISECONDS);
+        if (pkt == POISON_PILL) {
+            return null;
+        }
+        return pkt;
+    }
+
+    @Override
+    public Packet pollNow() {
+        Packet pkt = incomingQueue.poll();
+        return pkt == POISON_PILL ? null : pkt;
     }
 
     public InetAddress getDestinationAddress() {
@@ -108,12 +124,15 @@ public class NetworkTransmissionLayer implements TransmissionLayer {
     public void resetPeer() {
         this.destinationAddress = null;
         this.destinationPort = -1;
+        this.incomingQueue.clear();
     }
 
     @Override
     public void close() {
+        closed = true;
         if (socket != null && !socket.isClosed()) {
             socket.close();
         }
+        incomingQueue.offer(POISON_PILL);
     }
 }
