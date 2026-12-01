@@ -27,6 +27,10 @@ public class Packet {
         }
     }
 
+    private static final int SACK_FLAG = 0x80000000;
+    private static final ThreadLocal<CRC32> CRC_TL = ThreadLocal.withInitial(CRC32::new);
+    private static final ThreadLocal<byte[]> HEADER_TL = ThreadLocal.withInitial(() -> new byte[9]);
+
     private final Type type;
     private final int seqNum;
     private final int ackNum;
@@ -51,6 +55,24 @@ public class Packet {
     public static Packet createAck(int ackNum) {
         long checksum = computeChecksum(Type.ACK, 0, ackNum, new byte[0]);
         return new Packet(Type.ACK, 0, ackNum, checksum, new byte[0]);
+    }
+
+    /**
+     * Creates a SACK-enabled ACK carrying a cumulative watermark (ackNum = rcvBase - 1)
+     * and a 31-bit selective ACK mask in seqNum (bit i = packet ackNum + 2 + i received).
+     */
+    public static Packet createSackAck(int cumulativeWatermark, int mask31) {
+        int taggedMask = SACK_FLAG | (mask31 & 0x7FFFFFFF);
+        long checksum = computeChecksum(Type.ACK, taggedMask, cumulativeWatermark, new byte[0]);
+        return new Packet(Type.ACK, taggedMask, cumulativeWatermark, checksum, new byte[0]);
+    }
+
+    public boolean isSackAck() {
+        return type == Type.ACK && (seqNum & SACK_FLAG) != 0;
+    }
+
+    public int getSackMask31() {
+        return seqNum & 0x7FFFFFFF;
     }
 
     public static Packet createSyn(int seqNum, byte[] metadata) {
@@ -124,15 +146,21 @@ public class Packet {
     }
 
     public static long computeChecksum(Type type, int seqNum, int ackNum, byte[] payload) {
-        CRC32 crc = new CRC32();
+        CRC32 crc = CRC_TL.get();
+        crc.reset();
 
-        // Put header fields into a 9 byte buffer (1 byte type + 4 bytes seq + 4 bytes ack)
-        ByteBuffer header = ByteBuffer.allocate(9);
-        header.put(type.getCode());
-        header.putInt(seqNum);
-        header.putInt(ackNum);
+        byte[] h = HEADER_TL.get();
+        h[0] = type.getCode();
+        h[1] = (byte) (seqNum >>> 24);
+        h[2] = (byte) (seqNum >>> 16);
+        h[3] = (byte) (seqNum >>> 8);
+        h[4] = (byte) seqNum;
+        h[5] = (byte) (ackNum >>> 24);
+        h[6] = (byte) (ackNum >>> 16);
+        h[7] = (byte) (ackNum >>> 8);
+        h[8] = (byte) ackNum;
 
-        crc.update(header.array());
+        crc.update(h, 0, 9);
         if (payload != null && payload.length > 0) {
             crc.update(payload);
         }
