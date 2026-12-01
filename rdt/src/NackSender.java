@@ -48,8 +48,8 @@ public class NackSender implements RdtSender {
             stats.addBytesTransferred(pkt.getPayload().length);
             nextSeqStart++;
 
-            // Drain any NACKs that arrive during streaming (non-blocking / 1ms poll every 8 packets)
-            if (pkt.getSeqNum() % 8 == 7) {
+            // Drain any NACKs that arrive during streaming periodically without stalling every 8 packets
+            if (pkt.getSeqNum() % 256 == 255) {
                 drainIncomingNacks();
             }
         }
@@ -57,7 +57,7 @@ public class NackSender implements RdtSender {
 
     private void drainIncomingNacks() throws Exception {
         while (true) {
-            Packet pkt = layer.receive(1);
+            Packet pkt = layer.pollNow();
             if (pkt == null) {
                 break;
             }
