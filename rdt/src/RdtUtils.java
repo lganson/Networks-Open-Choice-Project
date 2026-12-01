@@ -138,4 +138,35 @@ public final class RdtUtils {
             stats.addBytesTransferred(payload.length);
         }
     }
+
+    public static String formatBytes(long bytes) {
+        if (bytes < 1024) {
+            return bytes + " B";
+        }
+        double kb = bytes / 1024.0;
+        if (kb < 1024.0) {
+            return String.format("%.1f KB", kb);
+        }
+        double mb = kb / 1024.0;
+        return String.format("%.2f MB", mb);
+    }
+
+    public static String formatProgressSummary(long done, long total, long startTimeMs, RdtProtocol protocol) {
+        if (total <= 0) {
+            return "Waiting for transfer...";
+        }
+        int pct = (int) Math.min(100, Math.round((done * 100.0) / total));
+        long elapsedMs = Math.max(1, System.currentTimeMillis() - startTimeMs);
+        double bytesPerSec = done / (elapsedMs / 1000.0);
+        double kbps = bytesPerSec / 1024.0;
+
+        String etaStr = "";
+        if (total > done && bytesPerSec > 1.0) {
+            long etaSec = Math.round((total - done) / bytesPerSec);
+            etaStr = " | ETA " + etaSec + "s";
+        }
+        String protoStr = protocol != null ? " | " + protocol.getDisplayName() : "";
+        return String.format("%d%% (%s / %s) | %.1f KB/s%s%s",
+                pct, formatBytes(done), formatBytes(total), kbps, etaStr, protoStr);
+    }
 }
