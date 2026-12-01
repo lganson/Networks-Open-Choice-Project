@@ -76,8 +76,9 @@ public class SrReceiver implements RdtReceiver {
                             rcvBase++;
                         }
                         inOrderBurst++;
+                        int batchSize = windowSize >= 128 ? 8 : ACK_BATCH_SIZE;
 
-                        if (windowSize < 16 || inOrderBurst >= ACK_BATCH_SIZE) {
+                        if (windowSize < 16 || inOrderBurst >= batchSize) {
                             sendSack(rcvBase, buffer);
                             inOrderBurst = 0;
                         } else {

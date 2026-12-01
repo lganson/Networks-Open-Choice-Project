@@ -28,7 +28,7 @@ public final class ProtocolSelector {
         if (loss >= 0.12) {
             return new Decision(
                     RdtProtocol.RBUDP,
-                    128,
+                    256,
                     timeoutMs,
                     String.format("high loss (%.1f%%) -> RBUDP bulk missing-list rounds", loss * 100)
             );
@@ -38,7 +38,7 @@ public final class ProtocolSelector {
         if (loss >= 0.02 && rtt >= 15.0) {
             return new Decision(
                     RdtProtocol.HYBRID_FEC_SR,
-                    64,
+                    128,
                     timeoutMs,
                     String.format("moderate loss (%.1f%%) & RTT %.1fms -> Hybrid FEC+SR recovers single drops in 0 RTT", loss * 100, rtt)
             );
@@ -46,7 +46,7 @@ public final class ProtocolSelector {
 
         // 4. High jitter / reordering with low-to-moderate loss: Selective Repeat + SACK buffers out-of-order packets cleanly
         if (jitter >= 5.0) {
-            int window = rtt >= 25.0 ? 256 : 128;
+            int window = rtt >= 20.0 ? 512 : 256;
             return new Decision(
                     RdtProtocol.SELECTIVE_REPEAT,
                     window,
@@ -59,7 +59,7 @@ public final class ProtocolSelector {
         if (rtt >= 40.0 && loss < 0.02) {
             return new Decision(
                     RdtProtocol.NACK_BASED,
-                    256,
+                    512,
                     timeoutMs,
                     String.format("high RTT (%.1fms) & clean link -> NACK-Based avoids ACK-window stalls", rtt)
             );
@@ -69,7 +69,7 @@ public final class ProtocolSelector {
         if (loss < 0.02 && jitter < 5.0 && rtt >= 10.0) {
             return new Decision(
                     RdtProtocol.GO_BACK_N,
-                    128,
+                    256,
                     timeoutMs,
                     String.format("low-jitter ordered link (rtt=%.1fms, loss=%.1f%%) -> Go-Back-N", rtt, loss * 100)
             );
@@ -78,7 +78,7 @@ public final class ProtocolSelector {
         // Default fallback: Selective Repeat (SACK) is the safest general-purpose pipelined protocol
         return new Decision(
                 RdtProtocol.SELECTIVE_REPEAT,
-                128,
+                256,
                 timeoutMs,
                 "balanced general-purpose link -> Selective Repeat (SACK)"
         );
