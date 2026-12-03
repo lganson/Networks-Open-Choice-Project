@@ -8,14 +8,28 @@ import java.util.List;
 public final class RdtUtils {
     public static final int DEFAULT_MAX_FIN_RETRIES = 15;
     public static final long DEFAULT_LINGER_MS = 120;
+    private static final ThreadLocal<Integer> THREAD_PAYLOAD_SIZE = new ThreadLocal<>();
 
     private RdtUtils() {}
+
+    public static void setThreadPayloadSize(Integer size) {
+        if (size == null) {
+            THREAD_PAYLOAD_SIZE.remove();
+        } else {
+            THREAD_PAYLOAD_SIZE.set(size);
+        }
+    }
+
+    public static int getEffectiveMaxPayloadSize() {
+        Integer override = THREAD_PAYLOAD_SIZE.get();
+        return override != null ? override : Packet.MAX_PAYLOAD_SIZE;
+    }
 
     /**
      * Splits raw data into DATA packets starting at startSeqNum.
      */
     public static List<Packet> chunkData(byte[] data, int startSeqNum) {
-        return chunkData(data, startSeqNum, Packet.MAX_PAYLOAD_SIZE);
+        return chunkData(data, startSeqNum, getEffectiveMaxPayloadSize());
     }
 
     /**

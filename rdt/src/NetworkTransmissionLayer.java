@@ -56,7 +56,7 @@ public class NetworkTransmissionLayer implements TransmissionLayer {
     }
 
     private void readLoop() {
-        byte[] receiveBuffer = new byte[Packet.MAX_PACKET_SIZE + 64];
+        byte[] receiveBuffer = new byte[1500];
         DatagramPacket datagram = new DatagramPacket(receiveBuffer, receiveBuffer.length);
         while (!closed && !socket.isClosed()) {
             try {
