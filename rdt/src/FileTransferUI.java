@@ -45,8 +45,21 @@ public class FileTransferUI extends JFrame {
     private final JProgressBar receiveProgressBar = new JProgressBar(0, 100);
 
     private volatile NetworkTransmissionLayer activeReceiveLayer = null;
+    private volatile FaultInjectingTransmissionLayer activeSendFaultLayer = null;
     private volatile ServerSocket activeTcpServerSocket = null;
     private volatile boolean stopRequested = false;
+
+    // Network Emulation tab controls
+    private final JCheckBox rdtFaultEnabledBox = new JCheckBox("Enable In-App UDP Fault Injection (live mid-transfer)");
+    private final JSpinner lossPctSpinner = new JSpinner(new SpinnerNumberModel(0.0, 0.0, 90.0, 1.0));
+    private final JSpinner dupPctSpinner = new JSpinner(new SpinnerNumberModel(0.0, 0.0, 50.0, 1.0));
+    private final JSpinner corruptPctSpinner = new JSpinner(new SpinnerNumberModel(0.0, 0.0, 50.0, 0.5));
+    private final JSpinner minDelaySpinner = new JSpinner(new SpinnerNumberModel(0, 0, 2000, 5));
+    private final JSpinner maxDelaySpinner = new JSpinner(new SpinnerNumberModel(0, 0, 2000, 5));
+    private final JComboBox<String> netemIfaceCombo = new JComboBox<>();
+    private final JButton applyNetemBtn = new JButton("Apply OS tc netem");
+    private final JButton resetNetemBtn = new JButton("Reset OS tc");
+    private volatile String activeNetemIface = null;
 
     public FileTransferUI() {
         super("RDT Adaptive UDP File Transfer");
@@ -59,6 +72,14 @@ public class FileTransferUI extends JFrame {
         JTabbedPane tabs = new JTabbedPane();
         tabs.addTab("Send File", buildSendPanel());
         tabs.addTab("Receive File", buildReceivePanel());
+        tabs.addTab("Network Emulation", buildEmulationPanel());
+
+        addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override
+            public void windowClosing(java.awt.event.WindowEvent e) {
+                cleanupNetemOnExit();
+            }
+        });
 
         root.add(tabs, BorderLayout.NORTH);
         root.add(buildLogPanel(), BorderLayout.CENTER);
@@ -311,9 +332,12 @@ public class FileTransferUI extends JFrame {
                 // Phase 1: Custom UDP RDT transfer
                 final long[] rdtStartMs = {0L};
                 AdaptiveTransferSender.Report rdtReport;
-                try (NetworkTransmissionLayer layer = new NetworkTransmissionLayer(0, host, port)) {
+                try (NetworkTransmissionLayer rawLayer = new NetworkTransmissionLayer(0, host, port);
+                     FaultInjectingTransmissionLayer faultLayer = new FaultInjectingTransmissionLayer(
+                             rawLayer, readConfiguredConditions(), rdtFaultEnabledBox.isSelected())) {
+                    activeSendFaultLayer = faultLayer;
                     AdaptiveTransferSender sender = new AdaptiveTransferSender(
-                            layer, segmentBytes, forced, true, this::appendLog);
+                            faultLayer, segmentBytes, forced, true, this::appendLog);
                     sender.setProgressListener((done, total, protocol) -> {
                         if (rdtStartMs[0] == 0L) {
                             rdtStartMs[0] = System.currentTimeMillis();
@@ -323,6 +347,8 @@ public class FileTransferUI extends JFrame {
                         updateProgressBar(sendProgressBar, pct, prefix + RdtUtils.formatProgressSummary(done, total, rdtStartMs[0], protocol));
                     });
                     rdtReport = sender.sendFile(filePath);
+                } finally {
+                    activeSendFaultLayer = null;
                 }
 
                 appendLog(String.format("[RDT Complete] %d bytes in %d ms (%.2f KB/s) | SHA-256: %s",
@@ -577,6 +603,183 @@ public class FileTransferUI extends JFrame {
             return Files.size(path);
         } catch (Exception e) {
             return 0;
+        }
+    }
+
+    private JPanel buildEmulationPanel() {
+        JPanel panel = new JPanel(new GridBagLayout());
+        panel.setBorder(new EmptyBorder(10, 12, 10, 12));
+        GridBagConstraints gbc = new GridBagConstraints();
+        gbc.insets = new Insets(4, 5, 4, 5);
+        gbc.anchor = GridBagConstraints.WEST;
+
+        // Row 0: Quick Presets
+        JComboBox<String> presetCombo = new JComboBox<>(new String[]{
+                "Preset: Clean (0% loss, 0ms)",
+                "Preset: Tailscale Jittery (0% loss, 15-45ms)",
+                "Preset: Moderate Loss (5% loss, 30-50ms)",
+                "Preset: Harsh Loss + Corrupt (15% loss, 2% dup, 1% corrupt, 40-80ms)"
+        });
+        presetCombo.addActionListener(e -> applyPreset(presetCombo.getSelectedIndex()));
+        gbc.gridx = 0; gbc.gridy = 0;
+        panel.add(new JLabel("Quick Preset:"), gbc);
+        gbc.gridx = 1; gbc.gridwidth = 3; gbc.fill = GridBagConstraints.HORIZONTAL; gbc.weightx = 1.0;
+        panel.add(presetCombo, gbc);
+
+        // Row 1: Loss, Dup, Corrupt
+        gbc.gridwidth = 1; gbc.weightx = 0; gbc.fill = GridBagConstraints.NONE;
+        gbc.gridx = 0; gbc.gridy = 1;
+        panel.add(new JLabel("Loss (%) / Dup (%) / Corrupt (%):"), gbc);
+        JPanel ratesRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        ratesRow.add(lossPctSpinner);
+        ratesRow.add(dupPctSpinner);
+        ratesRow.add(corruptPctSpinner);
+        gbc.gridx = 1; gbc.gridwidth = 3;
+        panel.add(ratesRow, gbc);
+
+        // Row 2: Min / Max Delay
+        gbc.gridwidth = 1;
+        gbc.gridx = 0; gbc.gridy = 2;
+        panel.add(new JLabel("One-Way Delay Min / Max (ms):"), gbc);
+        JPanel delayRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        delayRow.add(minDelaySpinner);
+        delayRow.add(new JLabel("to"));
+        delayRow.add(maxDelaySpinner);
+        gbc.gridx = 1; gbc.gridwidth = 3;
+        panel.add(delayRow, gbc);
+
+        // Row 3: In-App RDT Fault Injection
+        JButton applyLiveBtn = new JButton("Apply Live to RDT");
+        applyLiveBtn.addActionListener(e -> updateLiveFaultLayer());
+        rdtFaultEnabledBox.addActionListener(e -> updateLiveFaultLayer());
+        gbc.gridx = 0; gbc.gridy = 3; gbc.gridwidth = 3;
+        panel.add(rdtFaultEnabledBox, gbc);
+        gbc.gridx = 3; gbc.gridwidth = 1; gbc.anchor = GridBagConstraints.EAST;
+        panel.add(applyLiveBtn, gbc);
+
+        // Row 4: OS-level tc netem (Linux root)
+        populateNetworkInterfaces();
+        boolean linuxRoot = OsNetemController.isRootOnLinux();
+        applyNetemBtn.setEnabled(linuxRoot);
+        resetNetemBtn.setEnabled(linuxRoot);
+        applyNetemBtn.addActionListener(e -> applyOsNetem());
+        resetNetemBtn.addActionListener(e -> resetOsNetem());
+
+        JPanel netemRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+        netemRow.add(new JLabel("OS Interface:"));
+        netemRow.add(netemIfaceCombo);
+        netemRow.add(applyNetemBtn);
+        netemRow.add(resetNetemBtn);
+        gbc.gridx = 0; gbc.gridy = 4; gbc.gridwidth = 4; gbc.anchor = GridBagConstraints.WEST;
+        panel.add(netemRow, gbc);
+
+        // Row 5: Privilege / OS note
+        String osNote;
+        if (OsNetemController.isLinux()) {
+            osNote = linuxRoot
+                    ? "Linux root detected: OS tc netem applies to BOTH UDP RDT and OS TCP."
+                    : "Linux non-root: Run `sudo -E java -cp bin FileTransferUI` to enable OS tc netem (or use In-App RDT Fault Injection above).";
+        } else {
+            osNote = "Windows has no built-in tc CLI; use Clumsy (WinDivert) for OS TCP+UDP injection, or In-App RDT Fault Injection above.";
+        }
+        JLabel noteLabel = new JLabel(osNote);
+        noteLabel.setFont(noteLabel.getFont().deriveFont(Font.ITALIC, 11f));
+        gbc.gridx = 0; gbc.gridy = 5; gbc.gridwidth = 4;
+        panel.add(noteLabel, gbc);
+
+        return panel;
+    }
+
+    private void applyPreset(int idx) {
+        switch (idx) {
+            case 1 -> { lossPctSpinner.setValue(0.0); dupPctSpinner.setValue(0.0); corruptPctSpinner.setValue(0.0); minDelaySpinner.setValue(15); maxDelaySpinner.setValue(45); }
+            case 2 -> { lossPctSpinner.setValue(5.0); dupPctSpinner.setValue(0.0); corruptPctSpinner.setValue(0.0); minDelaySpinner.setValue(30); maxDelaySpinner.setValue(50); }
+            case 3 -> { lossPctSpinner.setValue(15.0); dupPctSpinner.setValue(2.0); corruptPctSpinner.setValue(1.0); minDelaySpinner.setValue(40); maxDelaySpinner.setValue(80); }
+            default -> { lossPctSpinner.setValue(0.0); dupPctSpinner.setValue(0.0); corruptPctSpinner.setValue(0.0); minDelaySpinner.setValue(0); maxDelaySpinner.setValue(0); }
+        }
+        updateLiveFaultLayer();
+    }
+
+    private NetworkConditions readConfiguredConditions() {
+        double loss = ((Number) lossPctSpinner.getValue()).doubleValue() / 100.0;
+        double dup = ((Number) dupPctSpinner.getValue()).doubleValue() / 100.0;
+        double corrupt = ((Number) corruptPctSpinner.getValue()).doubleValue() / 100.0;
+        long minD = ((Number) minDelaySpinner.getValue()).longValue();
+        long maxD = ((Number) maxDelaySpinner.getValue()).longValue();
+        return new NetworkConditions(loss, dup, corrupt, minD, maxD);
+    }
+
+    private void updateLiveFaultLayer() {
+        NetworkConditions cond = readConfiguredConditions();
+        boolean enabled = rdtFaultEnabledBox.isSelected();
+        FaultInjectingTransmissionLayer active = activeSendFaultLayer;
+        if (active != null) {
+            active.setConditions(cond);
+            active.setEnabled(enabled);
+        }
+        if (enabled) {
+            appendLog("[FaultInjector] Live RDT conditions set: " + cond);
+        } else {
+            appendLog("[FaultInjector] In-app RDT fault injection disabled.");
+        }
+    }
+
+    private void applyOsNetem() {
+        String iface = (String) netemIfaceCombo.getSelectedItem();
+        NetworkConditions cond = readConfiguredConditions();
+        try {
+            OsNetemController.applyNetem(iface, cond);
+            activeNetemIface = iface;
+            appendLog("[OS tc netem] Applied to " + iface + ": " + cond);
+            setStatus("OS tc netem active on " + iface);
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(this, "Failed to apply tc netem:\n" + ex.getMessage(), "tc Error", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void resetOsNetem() {
+        String iface = (String) netemIfaceCombo.getSelectedItem();
+        try {
+            OsNetemController.resetNetem(iface);
+            activeNetemIface = null;
+            appendLog("[OS tc netem] Reset qdisc on " + iface);
+            setStatus("OS tc netem cleared on " + iface);
+        } catch (Exception ex) {
+            appendLog("[OS tc netem] Reset note (" + iface + "): " + ex.getMessage());
+        }
+    }
+
+    private void cleanupNetemOnExit() {
+        if (activeNetemIface != null && OsNetemController.isRootOnLinux()) {
+            try {
+                OsNetemController.resetNetem(activeNetemIface);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void populateNetworkInterfaces() {
+        List<String> names = new ArrayList<>();
+        try {
+            Enumeration<NetworkInterface> ifaces = NetworkInterface.getNetworkInterfaces();
+            while (ifaces.hasMoreElements()) {
+                NetworkInterface iface = ifaces.nextElement();
+                if (iface.isUp()) {
+                    names.add(iface.getName());
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        if (names.isEmpty()) {
+            names.add("tailscale0");
+        }
+        names.sort((a, b) -> {
+            if (a.startsWith("tailscale")) return -1;
+            if (b.startsWith("tailscale")) return 1;
+            return a.compareTo(b);
+        });
+        for (String n : names) {
+            netemIfaceCombo.addItem(n);
         }
     }
 
