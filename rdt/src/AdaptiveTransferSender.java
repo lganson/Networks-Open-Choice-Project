@@ -85,7 +85,7 @@ public class AdaptiveTransferSender {
         } else if (totalBytes <= 128L * 1024 * 1024) {
             return 2 * 1024 * 1024;    // <= 128 MB -> 2 MB segments
         } else {
-            return 32 * 1024 * 1024;   // > 128 MB -> 32 MB segments (~10 segments for 323 MB)
+            return 8 * 1024 * 1024;    // > 128 MB -> 8 MB segments (~40 segments for 323 MB)
         }
     }
 
