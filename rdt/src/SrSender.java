@@ -55,9 +55,19 @@ public class SrSender implements RdtSender {
         Map<Integer, Long> sendTimes = new HashMap<>();
         Map<Integer, Integer> retryCounts = new HashMap<>();
 
+        boolean congestionControl = windowSize > 16;
+        double cwnd = congestionControl ? 16.0 : windowSize;
+        double ssthresh = windowSize * 0.75;
+        int lastFastRetxSeq = -1;
+        long lastFastRetxAt = 0;
+
         while (base < endSeq) {
-            // Send any unsent packets that fit in the window
-            while (nextToSend < base + windowSize && nextToSend < endSeq) {
+            int effectiveWindow = congestionControl
+                    ? Math.max(4, Math.min(windowSize, (int) Math.floor(cwnd)))
+                    : windowSize;
+
+            // Send any unsent packets that fit in the current window
+            while (nextToSend < base + effectiveWindow && nextToSend < endSeq) {
                 Packet pkt = packets.get(nextToSend - startSeq);
                 layer.send(pkt);
                 stats.recordOriginalPacketSent();
@@ -79,68 +89,50 @@ public class SrSender implements RdtSender {
             long waitMs = earliestDeadline - now;
             if (waitMs > 0) {
                 Packet response = layer.receive(waitMs);
-                if (response != null) {
+                boolean hadLossSignal = false;
+                while (response != null) {
                     if (!response.isValid()) {
                         stats.recordCorruptedPacketReceived();
                     } else if (response.getType() == Packet.Type.ACK) {
-                        if (response.isSackAck()) {
-                            int cumWatermark = response.getAckNum();
-                            int mask31 = response.getSackMask31();
-
-                            if (cumWatermark >= base) {
-                                int limit = Math.min(cumWatermark, nextToSend - 1);
-                                for (int s = base; s <= limit; s++) {
-                                    if (acked.add(s)) {
-                                        sendTimes.remove(s);
-                                        retryCounts.remove(s);
-                                        stats.addBytesTransferred(packets.get(s - startSeq).getPayload().length);
-                                    }
-                                }
-                            } else if (mask31 == 0) {
-                                stats.recordDuplicateAck();
-                            }
-
-                            for (int i = 0; i < 31; i++) {
-                                if ((mask31 & (1 << i)) != 0) {
-                                    int sackSeq = cumWatermark + 2 + i;
-                                    if (sackSeq >= base && sackSeq < nextToSend && acked.add(sackSeq)) {
-                                        sendTimes.remove(sackSeq);
-                                        retryCounts.remove(sackSeq);
-                                        stats.addBytesTransferred(packets.get(sackSeq - startSeq).getPayload().length);
-                                    }
-                                }
-                            }
-
-                            while (acked.contains(base)) {
-                                acked.remove(base);
-                                base++;
-                            }
-                        } else {
-                            int ackNum = response.getAckNum();
-                            if (ackNum >= base && ackNum < nextToSend) {
-                                if (acked.contains(ackNum)) {
-                                    stats.recordDuplicateAck();
-                                } else {
-                                    acked.add(ackNum);
-                                    sendTimes.remove(ackNum);
-                                    retryCounts.remove(ackNum);
-                                    stats.addBytesTransferred(packets.get(ackNum - startSeq).getPayload().length);
-
-                                    while (acked.contains(base)) {
-                                        acked.remove(base);
-                                        base++;
-                                    }
-                                }
-                            } else if (ackNum < base) {
-                                stats.recordDuplicateAck();
+                        int newlyAcked = processAck(response, base, nextToSend, startSeq, packets, acked, sendTimes, retryCounts);
+                        if (newlyAcked > 0 && congestionControl) {
+                            if (cwnd < ssthresh) {
+                                cwnd = Math.min(windowSize, cwnd + newlyAcked);
+                            } else {
+                                cwnd = Math.min(windowSize, cwnd + (newlyAcked / cwnd));
                             }
                         }
+                        while (acked.contains(base)) {
+                            acked.remove(base);
+                            base++;
+                        }
                     }
+                    response = layer.pollNow();
+                }
+
+                // 3-SACK Fast Retransmit for stalled head-of-line packet `base`
+                now = System.currentTimeMillis();
+                if (base < nextToSend && sendTimes.containsKey(base) && acked.size() >= 3) {
+                    long baseSentAt = sendTimes.get(base);
+                    long cooldown = Math.max(20, timeoutMs / 2);
+                    if ((now - baseSentAt) >= cooldown && (lastFastRetxSeq != base || (now - lastFastRetxAt) >= cooldown)) {
+                        layer.send(packets.get(base - startSeq));
+                        stats.recordRetransmission();
+                        sendTimes.put(base, now);
+                        lastFastRetxSeq = base;
+                        lastFastRetxAt = now;
+                        hadLossSignal = true;
+                    }
+                }
+                if (hadLossSignal && congestionControl) {
+                    ssthresh = Math.max(8.0, cwnd * 0.7);
+                    cwnd = ssthresh;
                 }
             }
 
             // Retransmit only packets whose individual timers have expired
             now = System.currentTimeMillis();
+            boolean timedOutAny = false;
             for (Map.Entry<Integer, Long> entry : sendTimes.entrySet()) {
                 int seq = entry.getKey();
                 long sentAt = entry.getValue();
@@ -154,9 +146,73 @@ public class SrSender implements RdtSender {
                     layer.send(packets.get(seq - startSeq));
                     stats.recordRetransmission();
                     entry.setValue(System.currentTimeMillis());
+                    timedOutAny = true;
                 }
             }
+            if (timedOutAny && congestionControl) {
+                ssthresh = Math.max(8.0, cwnd * 0.7);
+                cwnd = ssthresh;
+            }
         }
+    }
+
+    private int processAck(
+            Packet response,
+            int base,
+            int nextToSend,
+            int startSeq,
+            List<Packet> packets,
+            Set<Integer> acked,
+            Map<Integer, Long> sendTimes,
+            Map<Integer, Integer> retryCounts
+    ) {
+        int newlyAcked = 0;
+        if (response.isSackAck()) {
+            int cumWatermark = response.getAckNum();
+            int mask31 = response.getSackMask31();
+
+            if (cumWatermark >= base) {
+                int limit = Math.min(cumWatermark, nextToSend - 1);
+                for (int s = base; s <= limit; s++) {
+                    if (acked.add(s)) {
+                        sendTimes.remove(s);
+                        retryCounts.remove(s);
+                        stats.addBytesTransferred(packets.get(s - startSeq).getPayload().length);
+                        newlyAcked++;
+                    }
+                }
+            } else if (mask31 == 0) {
+                stats.recordDuplicateAck();
+            }
+
+            for (int i = 0; i < 31; i++) {
+                if ((mask31 & (1 << i)) != 0) {
+                    int sackSeq = cumWatermark + 2 + i;
+                    if (sackSeq >= base && sackSeq < nextToSend && acked.add(sackSeq)) {
+                        sendTimes.remove(sackSeq);
+                        retryCounts.remove(sackSeq);
+                        stats.addBytesTransferred(packets.get(sackSeq - startSeq).getPayload().length);
+                        newlyAcked++;
+                    }
+                }
+            }
+        } else {
+            int ackNum = response.getAckNum();
+            if (ackNum >= base && ackNum < nextToSend) {
+                if (acked.contains(ackNum)) {
+                    stats.recordDuplicateAck();
+                } else {
+                    acked.add(ackNum);
+                    sendTimes.remove(ackNum);
+                    retryCounts.remove(ackNum);
+                    stats.addBytesTransferred(packets.get(ackNum - startSeq).getPayload().length);
+                    newlyAcked++;
+                }
+            } else if (ackNum < base) {
+                stats.recordDuplicateAck();
+            }
+        }
+        return newlyAcked;
     }
 
     @Override
