@@ -65,8 +65,8 @@ public final class ProtocolSelector {
             );
         }
 
-        // 6. Ordered, low-loss, moderate-latency link: Go-Back-N matches SR with O(1) receiver state
-        if (loss < 0.02 && jitter < 15.0 && rtt >= 10.0) {
+        // 6. Strictly ordered, low-loss, moderate-latency link: Go-Back-N matches SR with O(1) receiver state
+        if (loss < 0.02 && jitter < 4.0 && rtt >= 10.0) {
             return new Decision(
                     RdtProtocol.GO_BACK_N,
                     256,
