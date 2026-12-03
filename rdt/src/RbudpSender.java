@@ -44,48 +44,54 @@ public class RbudpSender implements RdtSender {
         int endSeq = startSeq + packets.size();
         nextSeqStart = endSeq;
 
-        // Round 1: Blast all packets in the batch
-        for (Packet pkt : packets) {
-            layer.send(pkt);
-            stats.recordOriginalPacketSent();
-            if (paceDelayMs > 0) {
-                Thread.sleep(paceDelayMs);
-            }
-        }
+        // Blast in bounded sub-batches (<= 512 packets) so large segments don't overflow router/tunnel queues
+        final int subBatchSize = 512;
+        for (int batchOffset = 0; batchOffset < packets.size(); batchOffset += subBatchSize) {
+            int batchEndOffset = Math.min(packets.size(), batchOffset + subBatchSize);
+            int batchStartSeq = startSeq + batchOffset;
+            int batchEndSeq = startSeq + batchEndOffset;
 
-        // Subsequent rounds: Sync with receiver and retransmit only missing packets
-        int rounds = 0;
-        while (true) {
-            rounds++;
-            if (maxRounds > 0 && rounds > maxRounds) {
-                throw new IllegalStateException("Max rounds exceeded in RBUDP at endSeq=" + endSeq);
-            }
-
-            long syncSentAt = System.currentTimeMillis();
-            layer.send(Packet.createSyn(endSeq, new byte[0]));
-            Packet feedback = waitForSyncFeedback(endSeq, syncSentAt + timeoutMs);
-
-            if (feedback == null) {
-                stats.addErrorHandlingTimeMs(System.currentTimeMillis() - syncSentAt);
-                continue;
-            }
-
-            if (feedback.getType() == Packet.Type.ACK && feedback.getAckNum() == endSeq) {
-                for (Packet pkt : packets) {
-                    stats.addBytesTransferred(pkt.getPayload().length);
+            for (int i = batchOffset; i < batchEndOffset; i++) {
+                layer.send(packets.get(i));
+                stats.recordOriginalPacketSent();
+                if (paceDelayMs > 0) {
+                    Thread.sleep(paceDelayMs);
                 }
-                break;
             }
 
-            if (feedback.getType() == Packet.Type.NACK && feedback.getSeqNum() == endSeq) {
-                List<Integer> missingSeqs = unpackMissingSeqs(feedback.getPayload());
-                stats.addErrorHandlingTimeMs(System.currentTimeMillis() - syncSentAt);
-                for (int seq : missingSeqs) {
-                    if (seq >= startSeq && seq < endSeq) {
-                        layer.send(packets.get(seq - startSeq));
-                        stats.recordRetransmission();
-                        if (paceDelayMs > 0) {
-                            Thread.sleep(paceDelayMs);
+            int rounds = 0;
+            while (true) {
+                rounds++;
+                if (maxRounds > 0 && rounds > maxRounds) {
+                    throw new IllegalStateException("Max rounds exceeded in RBUDP at endSeq=" + batchEndSeq);
+                }
+
+                long syncSentAt = System.currentTimeMillis();
+                layer.send(Packet.createSyn(batchEndSeq, new byte[0]));
+                Packet feedback = waitForSyncFeedback(batchEndSeq, syncSentAt + timeoutMs);
+
+                if (feedback == null) {
+                    stats.addErrorHandlingTimeMs(System.currentTimeMillis() - syncSentAt);
+                    continue;
+                }
+
+                if (feedback.getType() == Packet.Type.ACK && feedback.getAckNum() == batchEndSeq) {
+                    for (int i = batchOffset; i < batchEndOffset; i++) {
+                        stats.addBytesTransferred(packets.get(i).getPayload().length);
+                    }
+                    break;
+                }
+
+                if (feedback.getType() == Packet.Type.NACK && feedback.getSeqNum() == batchEndSeq) {
+                    List<Integer> missingSeqs = unpackMissingSeqs(feedback.getPayload());
+                    stats.addErrorHandlingTimeMs(System.currentTimeMillis() - syncSentAt);
+                    for (int seq : missingSeqs) {
+                        if (seq >= batchStartSeq && seq < batchEndSeq) {
+                            layer.send(packets.get(seq - startSeq));
+                            stats.recordRetransmission();
+                            if (paceDelayMs > 0) {
+                                Thread.sleep(paceDelayMs);
+                            }
                         }
                     }
                 }
