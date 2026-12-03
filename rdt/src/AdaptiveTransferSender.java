@@ -47,6 +47,7 @@ public class AdaptiveTransferSender {
     private final PassiveTelemetryLayer telemetryLayer;
     private final int configuredSegmentBytes; // 0 = auto-scale based on file size
     private final RdtProtocol forcedProtocol; // null = adaptive AUTO mode
+    private final OptimizationConfig config;
     private final boolean verbose;
     private final Consumer<String> logger;
     private volatile TransferProgressListener progressListener;
@@ -58,17 +59,29 @@ public class AdaptiveTransferSender {
     private volatile RdtProtocol activeProtocol = null;
 
     public AdaptiveTransferSender(TransmissionLayer layer) {
-        this(layer, DEFAULT_SEGMENT_BYTES, null, true, System.out::println);
+        this(layer, DEFAULT_SEGMENT_BYTES, null, OptimizationConfig.defaults(), true, System.out::println);
     }
 
     public AdaptiveTransferSender(TransmissionLayer layer, int segmentBytes, RdtProtocol forcedProtocol, boolean verbose) {
-        this(layer, segmentBytes, forcedProtocol, verbose, System.out::println);
+        this(layer, segmentBytes, forcedProtocol, OptimizationConfig.defaults(), verbose, System.out::println);
     }
 
     public AdaptiveTransferSender(TransmissionLayer layer, int segmentBytes, RdtProtocol forcedProtocol, boolean verbose, Consumer<String> logger) {
+        this(layer, segmentBytes, forcedProtocol, OptimizationConfig.defaults(), verbose, logger);
+    }
+
+    public AdaptiveTransferSender(
+            TransmissionLayer layer,
+            int segmentBytes,
+            RdtProtocol forcedProtocol,
+            OptimizationConfig config,
+            boolean verbose,
+            Consumer<String> logger
+    ) {
         this.telemetryLayer = new PassiveTelemetryLayer(layer);
         this.configuredSegmentBytes = segmentBytes <= 0 ? AUTO_SEGMENT_BYTES : Math.max(Packet.MAX_PAYLOAD_SIZE, segmentBytes);
         this.forcedProtocol = forcedProtocol;
+        this.config = config != null ? config : OptimizationConfig.defaults();
         this.verbose = verbose;
         this.logger = logger != null ? logger : System.out::println;
     }
@@ -146,26 +159,36 @@ public class AdaptiveTransferSender {
         }
 
         try {
-            // 1. Combined FILE handshake + 2 extra probes in 1 RTT (0ms sleep, minimal probe overhead)
+            RdtUtils.setThreadPayloadSize(config.payloadSizeBytes());
+            log("[AdaptiveSender] Optimizations: " + config.summary());
+
             String safeName = fileName.replace(":", "_");
             String fileHeader = "FILE:" + safeName + ":" + totalBytes + ":" + sha256;
-            NetworkMetrics metrics = NetworkProber.probeWithControl(
-                    telemetryLayer, nextCtrlSeq--, fileHeader.getBytes(StandardCharsets.UTF_8), 2, 1000);
-            log(String.format("[AdaptiveSender] Combined FILE+Probe: %s | Segment size: %s",
-                    metrics, RdtUtils.formatBytes(effectiveSegmentBytes)));
+            NetworkMetrics metrics;
+            if (config.combinedStartupProbe()) {
+                metrics = NetworkProber.probeWithControl(
+                        telemetryLayer, nextCtrlSeq--, fileHeader.getBytes(StandardCharsets.UTF_8), 2, 1000);
+                log(String.format("[AdaptiveSender] Combined FILE+Probe: %s | Segment size: %s",
+                        metrics, RdtUtils.formatBytes(effectiveSegmentBytes)));
+            } else {
+                metrics = NetworkProber.probe(telemetryLayer, 0, 8, 500);
+                sendControlAndWaitAck(nextCtrlSeq--, fileHeader, Math.max(150, metrics.getRecommendedTimeoutMs()));
+                log(String.format("[AdaptiveSender] Separate Probe+FILE: %s | Segment size: %s",
+                        metrics, RdtUtils.formatBytes(effectiveSegmentBytes)));
+            }
             emitProgress(0, totalBytes, null);
 
-            // 3. Stream segments, adapting via passive in-band telemetry between segments
+            // 3. Stream segments, adapting via passive in-band telemetry or active re-probing
             long remaining = totalBytes;
             int segmentIndex = 0;
             RdtProtocol previousProtocol = null;
 
             if (totalBytes == 0) {
                 ProtocolSelector.Decision decision = chooseDecision(metrics, 0);
-                String segCmd = "SEG:" + segmentIndex + ":" + decision.protocol().name() + ":" + decision.windowSize();
+                String segCmd = "SEG:" + segmentIndex + ":" + decision.protocol().name() + ":" + decision.windowSize() + ":" + config.srSackBatching();
                 sendControlAndWaitAck(nextCtrlSeq--, segCmd, decision.timeoutMs());
 
-                RdtSender sender = RdtFactory.createSender(decision.protocol(), telemetryLayer, decision.windowSize(), decision.timeoutMs());
+                RdtSender sender = RdtFactory.createSender(decision.protocol(), telemetryLayer, decision.windowSize(), decision.timeoutMs(), config);
                 activeProtocol = decision.protocol();
                 activeSegmentStats = sender.getStats();
                 sender.sendData(new byte[0]);
@@ -185,12 +208,15 @@ public class AdaptiveTransferSender {
                 byte[] chunk = (len == readBuf.length) ? readBuf : Arrays.copyOf(readBuf, len);
 
                 if (segmentIndex > 0) {
-                    // Derive updated RTT, jitter, and loss passively from the just-completed segment
                     SegmentLog prev = segmentLogs.get(segmentLogs.size() - 1);
                     int orig = prev.stats().getOriginalPacketsSent();
                     int retx = prev.stats().getRetransmissions();
                     double observedRetxRate = (orig + retx) > 0 ? (double) retx / (orig + retx) : 0.0;
-                    metrics = telemetryLayer.buildMetrics(metrics, observedRetxRate);
+                    if (config.passiveTelemetry()) {
+                        metrics = telemetryLayer.buildMetrics(metrics, observedRetxRate);
+                    } else {
+                        metrics = NetworkProber.probe(telemetryLayer, segmentIndex, 5, 400).blendWithObservedLoss(observedRetxRate);
+                    }
                 }
 
                 ProtocolSelector.Decision decision = chooseDecision(metrics, len);
@@ -207,10 +233,10 @@ public class AdaptiveTransferSender {
                 previousProtocol = decision.protocol();
 
                 telemetryLayer.beginSegment(decision.protocol());
-                String segCmd = "SEG:" + segmentIndex + ":" + decision.protocol().name() + ":" + decision.windowSize();
+                String segCmd = "SEG:" + segmentIndex + ":" + decision.protocol().name() + ":" + decision.windowSize() + ":" + config.srSackBatching();
                 sendControlAndWaitAck(nextCtrlSeq--, segCmd, Math.max(120, decision.timeoutMs()));
 
-                RdtSender sender = RdtFactory.createSender(decision.protocol(), telemetryLayer, decision.windowSize(), decision.timeoutMs());
+                RdtSender sender = RdtFactory.createSender(decision.protocol(), telemetryLayer, decision.windowSize(), decision.timeoutMs(), config);
                 activeProtocol = decision.protocol();
                 activeSegmentStats = sender.getStats();
                 sender.sendData(chunk);
@@ -237,6 +263,7 @@ public class AdaptiveTransferSender {
 
             return new Report(fileName, totalBytes, durationMs, throughputKBps, sha256, segmentLogs);
         } finally {
+            RdtUtils.setThreadPayloadSize(null);
             activeSegmentStats = null;
             if (progressTicker != null) {
                 progressTicker.shutdownNow();
@@ -258,10 +285,10 @@ public class AdaptiveTransferSender {
 
     private ProtocolSelector.Decision chooseDecision(NetworkMetrics metrics, int chunkBytes) {
         if (forcedProtocol != null) {
-            int win = metrics.getAvgRttMs() >= 15.0 ? 64 : 32;
+            int win = config.largeWindows() ? (metrics.getAvgRttMs() >= 15.0 ? 256 : 128) : 8;
             return new ProtocolSelector.Decision(forcedProtocol, win, metrics.getRecommendedTimeoutMs(), "user-forced protocol");
         }
-        return ProtocolSelector.select(metrics, chunkBytes);
+        return ProtocolSelector.select(metrics, chunkBytes, config.largeWindows());
     }
 
     private void sendControlAndWaitAck(int ctrlSeq, String command, long timeoutMs) throws Exception {

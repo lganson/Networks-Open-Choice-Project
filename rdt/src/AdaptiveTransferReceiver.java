@@ -182,10 +182,11 @@ public class AdaptiveTransferReceiver {
                             fileName, RdtUtils.formatBytes(expectedTotalBytes)));
                     emitProgress(0, expectedTotalBytes, null);
                 } else if (cmd.startsWith("SEG:")) {
-                    String[] parts = cmd.split(":", 4);
+                    String[] parts = cmd.split(":", 5);
                     int segIdx = Integer.parseInt(parts[1]);
                     RdtProtocol protocol = RdtProtocol.valueOf(parts[2]);
                     int windowSize = Integer.parseInt(parts[3]);
+                    boolean enableSackBatching = parts.length >= 5 ? Boolean.parseBoolean(parts[4]) : true;
                     lastProtocol = protocol;
                     protocolsUsed.add(protocol);
 
@@ -196,7 +197,7 @@ public class AdaptiveTransferReceiver {
 
                     controlLayer.setActiveCtrlSeq(ctrlSeq);
                     controlLayer.setInSegment(true);
-                    RdtReceiver receiver = RdtFactory.createReceiver(protocol, controlLayer, windowSize, segmentLingerMs);
+                    RdtReceiver receiver = RdtFactory.createReceiver(protocol, controlLayer, windowSize, segmentLingerMs, enableSackBatching);
                     activeProtocol = protocol;
                     activeSegmentStats = receiver.getStats();
                     byte[] segmentBytes = receiver.receiveData();

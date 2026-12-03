@@ -64,6 +64,18 @@ public class FileTransferUI extends JFrame {
     private final JButton stopClumsyBtn = new JButton("Stop Clumsy");
     private volatile String activeNetemIface = null;
 
+    // Sender-controlled optimization toggles (locked while sending)
+    private final JCheckBox optLargeWindowsBox = new JCheckBox("Large BDP-Scaled Windows (64-512 vs 8-16)", true);
+    private final JCheckBox optTailscaleMtuBox = new JCheckBox("Tailscale MTU Payload Cap (1200 B vs 1400 B)", true);
+    private final JCheckBox optCombinedProbeBox = new JCheckBox("Combined Startup Probe + File Metadata (1-RTT)", true);
+    private final JCheckBox optPassiveTelemetryBox = new JCheckBox("Passive Telemetry (skip extra inter-segment probes)", true);
+    private final JCheckBox optSrCongestionBox = new JCheckBox("SR Slow Start / AIMD + 4-SACK Fast Retransmit", true);
+    private final JCheckBox optSrSackBatchingBox = new JCheckBox("SR SACK Ranges & ACK Batching", true);
+    private final JCheckBox optRbudpSubBatchingBox = new JCheckBox("RBUDP 512-Packet Sub-Batching", true);
+    private final JButton enableAllOptsBtn = new JButton("Enable All (Default)");
+    private final JButton disableAllOptsBtn = new JButton("Disable All (Legacy Baseline)");
+    private final JLabel optLockLabel = new JLabel("Adjust before starting a transfer (locked mid-send).");
+
     public FileTransferUI() {
         super("RDT Adaptive UDP File Transfer");
         setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
@@ -76,6 +88,7 @@ public class FileTransferUI extends JFrame {
         tabs.addTab("Send File", buildSendPanel());
         tabs.addTab("Receive File", buildReceivePanel());
         tabs.addTab("Network Emulation", buildEmulationPanel());
+        tabs.addTab("Optimizations", buildOptimizationsPanel());
 
         addWindowListener(new java.awt.event.WindowAdapter() {
             @Override
@@ -320,6 +333,7 @@ public class FileTransferUI extends JFrame {
         RdtProtocol forced = (selected == null || selected.startsWith("AUTO")) ? null : RdtProtocol.valueOf(selected);
         int segmentBytes = parseSegmentSizeChoice((String) segmentSizeCombo.getSelectedItem());
         String modeLabel = forced == null ? "AUTO" : forced.name();
+        OptimizationConfig optConfig = readOptimizationConfig();
 
         setSendButtonsEnabled(false);
         updateProgressBar(sendProgressBar, 0, "Probing network...");
@@ -340,7 +354,7 @@ public class FileTransferUI extends JFrame {
                              rawLayer, readConfiguredConditions(), rdtFaultEnabledBox.isSelected())) {
                     activeSendFaultLayer = faultLayer;
                     AdaptiveTransferSender sender = new AdaptiveTransferSender(
-                            faultLayer, segmentBytes, forced, true, this::appendLog);
+                            faultLayer, segmentBytes, forced, optConfig, true, this::appendLog);
                     sender.setProgressListener((done, total, protocol) -> {
                         if (rdtStartMs[0] == 0L) {
                             rdtStartMs[0] = System.currentTimeMillis();
@@ -563,6 +577,18 @@ public class FileTransferUI extends JFrame {
     private void setSendButtonsEnabled(boolean enabled) {
         sendButton.setEnabled(enabled);
         diagnosticButton.setEnabled(enabled);
+        optLargeWindowsBox.setEnabled(enabled);
+        optTailscaleMtuBox.setEnabled(enabled);
+        optCombinedProbeBox.setEnabled(enabled);
+        optPassiveTelemetryBox.setEnabled(enabled);
+        optSrCongestionBox.setEnabled(enabled);
+        optSrSackBatchingBox.setEnabled(enabled);
+        optRbudpSubBatchingBox.setEnabled(enabled);
+        enableAllOptsBtn.setEnabled(enabled);
+        disableAllOptsBtn.setEnabled(enabled);
+        optLockLabel.setText(enabled
+                ? "Adjust before starting a transfer (locked mid-send)."
+                : "Locked: transfer in progress (cannot change mid-send).");
     }
 
     private static void closeQuietly(AutoCloseable c) {
@@ -856,6 +882,72 @@ public class FileTransferUI extends JFrame {
         } catch (Exception ignored) {
         }
         return ips.isEmpty() ? "127.0.0.1" : String.join(", ", ips);
+    }
+
+    private JPanel buildOptimizationsPanel() {
+        JPanel panel = new JPanel(new BorderLayout(8, 8));
+        panel.setBorder(new EmptyBorder(10, 10, 10, 10));
+
+        JLabel header = new JLabel(
+                "<html><b>Sender-Controlled RDT Optimizations</b><br>"
+                + "Toggle individual optimizations on or off before starting a transfer to benchmark their impact.<br>"
+                + "All controls are locked while a transfer is active so settings stay consistent for the entire send.</html>");
+        panel.add(header, BorderLayout.NORTH);
+
+        JPanel listPanel = new JPanel(new GridLayout(0, 1, 4, 6));
+        listPanel.setBorder(BorderFactory.createTitledBorder("Protocol & Transport Optimizations"));
+
+        optLargeWindowsBox.setToolTipText("Scale SR/GBN/RBUDP windows to BDP (64-512) instead of legacy 8-16.");
+        optTailscaleMtuBox.setToolTipText("Cap UDP payload at 1200 B (1220 B packet) to avoid Tailscale WireGuard fragmentation; off uses 1400 B.");
+        optCombinedProbeBox.setToolTipText("Piggyback FILE metadata onto the initial RTT/loss probe to save 1 RTT on startup.");
+        optPassiveTelemetryBox.setToolTipText("Use live transfer RTT/loss telemetry between segments instead of running extra active probes.");
+        optSrCongestionBox.setToolTipText("Enable Slow Start / AIMD congestion control and 4-SACK Fast Retransmit in Selective Repeat.");
+        optSrSackBatchingBox.setToolTipText("Send SACK bitmasks and batch SR ACKs (every 16 packets / 4 ms) instead of 1-for-1 cumulative ACKs.");
+        optRbudpSubBatchingBox.setToolTipText("Split large RBUDP segments into 512-packet sub-batches to bound bitmap size and recovery latency.");
+
+        listPanel.add(optLargeWindowsBox);
+        listPanel.add(optTailscaleMtuBox);
+        listPanel.add(optCombinedProbeBox);
+        listPanel.add(optPassiveTelemetryBox);
+        listPanel.add(optSrCongestionBox);
+        listPanel.add(optSrSackBatchingBox);
+        listPanel.add(optRbudpSubBatchingBox);
+
+        JPanel centerWrap = new JPanel(new BorderLayout(8, 8));
+        centerWrap.add(listPanel, BorderLayout.NORTH);
+
+        JPanel btnBar = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 4));
+        enableAllOptsBtn.addActionListener(e -> setAllOptimizationBoxes(true));
+        disableAllOptsBtn.addActionListener(e -> setAllOptimizationBoxes(false));
+        btnBar.add(enableAllOptsBtn);
+        btnBar.add(disableAllOptsBtn);
+        btnBar.add(optLockLabel);
+        centerWrap.add(btnBar, BorderLayout.CENTER);
+
+        panel.add(centerWrap, BorderLayout.CENTER);
+        return panel;
+    }
+
+    private void setAllOptimizationBoxes(boolean selected) {
+        optLargeWindowsBox.setSelected(selected);
+        optTailscaleMtuBox.setSelected(selected);
+        optCombinedProbeBox.setSelected(selected);
+        optPassiveTelemetryBox.setSelected(selected);
+        optSrCongestionBox.setSelected(selected);
+        optSrSackBatchingBox.setSelected(selected);
+        optRbudpSubBatchingBox.setSelected(selected);
+    }
+
+    private OptimizationConfig readOptimizationConfig() {
+        return new OptimizationConfig(
+                optLargeWindowsBox.isSelected(),
+                optTailscaleMtuBox.isSelected(),
+                optCombinedProbeBox.isSelected(),
+                optPassiveTelemetryBox.isSelected(),
+                optSrCongestionBox.isSelected(),
+                optSrSackBatchingBox.isSelected(),
+                optRbudpSubBatchingBox.isSelected()
+        );
     }
 
     public static void main(String[] args) {
