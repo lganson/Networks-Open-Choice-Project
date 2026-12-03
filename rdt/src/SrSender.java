@@ -56,10 +56,12 @@ public class SrSender implements RdtSender {
         Map<Integer, Integer> retryCounts = new HashMap<>();
 
         boolean congestionControl = windowSize > 16;
-        double cwnd = congestionControl ? Math.min(windowSize, 32.0) : windowSize;
+        double cwnd = congestionControl ? Math.min(windowSize, 64.0) : windowSize;
         double ssthresh = windowSize * 0.75;
+        double minCwnd = Math.min(windowSize, 64.0);
         int lastFastRetxSeq = -1;
         long lastFastRetxAt = 0;
+        long lastBackoffAt = 0;
 
         while (base < endSeq) {
             int effectiveWindow = congestionControl
@@ -112,9 +114,9 @@ public class SrSender implements RdtSender {
 
                 // 3-SACK Fast Retransmit for stalled head-of-line packet `base`
                 now = System.currentTimeMillis();
-                if (base < nextToSend && sendTimes.containsKey(base) && acked.size() >= 3) {
+                if (base < nextToSend && sendTimes.containsKey(base) && acked.size() >= 4) {
                     long baseSentAt = sendTimes.get(base);
-                    long cooldown = Math.max(80, (timeoutMs * 3) / 4);
+                    long cooldown = Math.max(30, timeoutMs / 3);
                     if ((now - baseSentAt) >= cooldown && (lastFastRetxSeq != base || (now - lastFastRetxAt) >= cooldown)) {
                         layer.send(packets.get(base - startSeq));
                         stats.recordRetransmission();
@@ -124,9 +126,10 @@ public class SrSender implements RdtSender {
                         hadLossSignal = true;
                     }
                 }
-                if (hadLossSignal && congestionControl) {
-                    ssthresh = Math.max(8.0, cwnd * 0.7);
+                if (hadLossSignal && congestionControl && (now - lastBackoffAt) >= Math.max(40, timeoutMs / 2)) {
+                    ssthresh = Math.max(minCwnd, cwnd * 0.85);
                     cwnd = ssthresh;
+                    lastBackoffAt = now;
                 }
             }
 
@@ -149,9 +152,10 @@ public class SrSender implements RdtSender {
                     timedOutAny = true;
                 }
             }
-            if (timedOutAny && congestionControl) {
-                ssthresh = Math.max(8.0, cwnd * 0.7);
+            if (timedOutAny && congestionControl && (now - lastBackoffAt) >= Math.max(40, timeoutMs / 2)) {
+                ssthresh = Math.max(minCwnd, cwnd * 0.8);
                 cwnd = ssthresh;
+                lastBackoffAt = now;
             }
         }
     }
