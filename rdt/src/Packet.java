@@ -4,7 +4,7 @@ import java.util.zip.CRC32;
 
 public class Packet {
     public static final int HEADER_SIZE = 20;
-    public static final int MAX_PAYLOAD_SIZE = 1400;
+    public static final int MAX_PAYLOAD_SIZE = 1200; // Fits within 1280B Tailscale/WireGuard MTU without fragmentation
     public static final int MAX_PACKET_SIZE = HEADER_SIZE + MAX_PAYLOAD_SIZE;
 
     public enum Type {
