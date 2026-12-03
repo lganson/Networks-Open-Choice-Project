@@ -10,6 +10,16 @@ We’ll skip sections piped to the socket to simulate dropped packets, duplicate
 
 ---
 
+## Project Structure (`rdt/src/`)
+- `core/` — Packet format, protocol enum/interfaces, `RdtFactory`, `RdtUtils`, `OptimizationConfig`, and transfer stats
+- `transport/` — `TransmissionLayer`, UDP socket layer, simulated/fault-injecting layers, and OS `tc netem` / Clumsy controller
+- `protocols/` — Implementations of all 7 RDT protocols (`StopAndWait`, `Gbn`, `Sr`, `FecSr`, `Nack`, `Rbudp`, `TcpLike`)
+- `adaptive/` — `AdaptiveTransferSender`/`Receiver`, `ProtocolSelector`, `NetworkProber`, passive telemetry, and TCP baseline
+- `app/` — `FileTransferUI` (Swing GUI) and `FileTransferClient` (CLI)
+- `test/` — `SimulationTest`, `RdtProtocolTest`, `AdaptiveClientTest`, and `BenchmarkRunner`
+
+---
+
 ## How to Build & Run
 
 ### Prerequisites
@@ -20,50 +30,51 @@ From the repository root:
 
 **Windows (PowerShell):**
 ```powershell
-javac -d bin (Get-ChildItem -Path rdt\src\*.java).FullName
+javac -d bin (Get-ChildItem -Path rdt\src -Recurse -Filter *.java).FullName
 ```
 
 **Linux / macOS:**
 ```bash
-mkdir -p bin && javac -d bin rdt/src/*.java
+mkdir -p bin && javac -d bin $(find rdt/src -name "*.java")
 ```
 
 ---
 
-### 2. Run the GUI Client (`FileTransferUI`)
+### 2. Run the GUI Client (`app.FileTransferUI`)
 Launch the Swing UI on both the sending and receiving machines:
 ```bash
-java -cp bin FileTransferUI
+java -cp bin app.FileTransferUI
 ```
 
 - **Receive File tab**: Shows your local / Tailscale IPv4 addresses, lets you pick a listen port (default `9000` for both UDP RDT and TCP diagnostic baseline) and save folder (`received_files/`), and stays listening until you click **Stop**.
 - **Send File tab**: Enter the receiver's IP/hostname (e.g., Tailscale IP or MagicDNS name) and port, browse for a file, choose **AUTO (Adaptive)** or pin a specific protocol, and click **Send File** or **Diagnostic: RDT vs TCP** (runs RDT over UDP followed by regular OS TCP on the same port and prints a side-by-side comparison + CSV line).
+- **Optimizations tab**: Toggle individual protocol/transport optimizations before starting a transfer (locked mid-send).
 - **Network Emulation tab**:
   - **In-App UDP Fault Injection**: Works on any OS without admin privileges; injects loss, delay/jitter, duplication, and corruption live on the RDT UDP layer.
   - **Linux OS-level `tc netem` (affects both UDP RDT and OS TCP)**:
     ```bash
-    sudo -E env HOME=$HOME java -cp bin FileTransferUI
+    sudo -E env HOME=$HOME java -cp bin app.FileTransferUI
     ```
-    *(Or run `FileTransferUI` normally and apply `sudo tc qdisc replace dev tailscale0 root netem delay 50ms 15ms loss 5%` in a separate terminal; reset with `sudo tc qdisc del dev tailscale0 root`.)*
+    *(Or run `app.FileTransferUI` normally and apply `sudo tc qdisc replace dev tailscale0 root netem delay 50ms 15ms loss 5%` in a separate terminal; reset with `sudo tc qdisc del dev tailscale0 root`.)*
   - **Windows OS-level Clumsy (affects both UDP RDT and OS TCP)**:
     Run PowerShell as **Administrator**, download `clumsy.exe` from [github.com/jagt/clumsy/releases](https://github.com/jagt/clumsy/releases), and select it in the **Network Emulation** tab.
 
 ---
 
-### 3. Run the CLI Client (`FileTransferClient`)
+### 3. Run the CLI Client (`app.FileTransferClient`)
 On the receiving machine:
 ```bash
-java -cp bin FileTransferClient receive 9000 ./received_files
+java -cp bin app.FileTransferClient receive 9000 ./received_files
 ```
 
 On the sending machine:
 ```bash
 # Adaptive mode (AUTO)
-java -cp bin FileTransferClient send <dest-ip-or-host> 9000 path/to/file.zip AUTO
+java -cp bin app.FileTransferClient send <dest-ip-or-host> 9000 path/to/file.zip AUTO
 
 # Or force a specific protocol:
 # STOP_AND_WAIT | GO_BACK_N | SELECTIVE_REPEAT | HYBRID_FEC_SR | NACK_BASED | RBUDP | TCP_LIKE
-java -cp bin FileTransferClient send <dest-ip-or-host> 9000 path/to/file.zip SELECTIVE_REPEAT
+java -cp bin app.FileTransferClient send <dest-ip-or-host> 9000 path/to/file.zip SELECTIVE_REPEAT
 ```
 
 ---
@@ -71,15 +82,15 @@ java -cp bin FileTransferClient send <dest-ip-or-host> 9000 path/to/file.zip SEL
 ### 4. Run Simulation Tests & CSV Benchmarks
 ```bash
 # Simulated transmission layer validation (delay distribution, loss, mid-stream degradation, corruption)
-java -ea -cp bin SimulationTest
+java -ea -cp bin test.SimulationTest
 
 # All 7 RDT protocols across ideal, fixed-delay, jitter, harsh, and asymmetric channels
-java -ea -cp bin RdtProtocolTest
+java -ea -cp bin test.RdtProtocolTest
 
 # Adaptive mid-transfer switching, real UDP loopback, and OS TCP baseline tests
-java -ea -cp bin AdaptiveClientTest
+java -ea -cp bin test.AdaptiveClientTest
 
 # Automated 4-sweep CSV benchmark (outputs benchmark_results.csv)
-java -cp bin BenchmarkRunner benchmark_results.csv 3
+java -cp bin test.BenchmarkRunner benchmark_results.csv 3
 ```
 
