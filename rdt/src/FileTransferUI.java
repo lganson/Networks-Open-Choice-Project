@@ -59,6 +59,9 @@ public class FileTransferUI extends JFrame {
     private final JComboBox<String> netemIfaceCombo = new JComboBox<>();
     private final JButton applyNetemBtn = new JButton("Apply OS tc netem");
     private final JButton resetNetemBtn = new JButton("Reset OS tc");
+    private final JTextField clumsyPathField = new JTextField(OsNetemController.findClumsyExe(), 22);
+    private final JButton applyClumsyBtn = new JButton("Apply OS Clumsy");
+    private final JButton stopClumsyBtn = new JButton("Stop Clumsy");
     private volatile String activeNetemIface = null;
 
     public FileTransferUI() {
@@ -657,30 +660,51 @@ public class FileTransferUI extends JFrame {
         gbc.gridx = 3; gbc.gridwidth = 1; gbc.anchor = GridBagConstraints.EAST;
         panel.add(applyLiveBtn, gbc);
 
-        // Row 4: OS-level tc netem (Linux root)
-        populateNetworkInterfaces();
-        boolean linuxRoot = OsNetemController.isRootOnLinux();
-        applyNetemBtn.setEnabled(linuxRoot);
-        resetNetemBtn.setEnabled(linuxRoot);
-        applyNetemBtn.addActionListener(e -> applyOsNetem());
-        resetNetemBtn.addActionListener(e -> resetOsNetem());
-
-        JPanel netemRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
-        netemRow.add(new JLabel("OS Interface:"));
-        netemRow.add(netemIfaceCombo);
-        netemRow.add(applyNetemBtn);
-        netemRow.add(resetNetemBtn);
-        gbc.gridx = 0; gbc.gridy = 4; gbc.gridwidth = 4; gbc.anchor = GridBagConstraints.WEST;
-        panel.add(netemRow, gbc);
-
-        // Row 5: Privilege / OS note
+        // Row 4: OS-level network emulation (Linux tc netem OR Windows Clumsy)
         String osNote;
         if (OsNetemController.isLinux()) {
+            populateNetworkInterfaces();
+            boolean linuxRoot = OsNetemController.isRootOnLinux();
+            applyNetemBtn.setEnabled(linuxRoot);
+            resetNetemBtn.setEnabled(linuxRoot);
+            applyNetemBtn.addActionListener(e -> applyOsNetem());
+            resetNetemBtn.addActionListener(e -> resetOsNetem());
+
+            JPanel netemRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+            netemRow.add(new JLabel("OS Interface:"));
+            netemRow.add(netemIfaceCombo);
+            netemRow.add(applyNetemBtn);
+            netemRow.add(resetNetemBtn);
+            gbc.gridx = 0; gbc.gridy = 4; gbc.gridwidth = 4; gbc.anchor = GridBagConstraints.WEST;
+            panel.add(netemRow, gbc);
+
             osNote = linuxRoot
                     ? "Linux root detected: OS tc netem applies to BOTH UDP RDT and OS TCP."
                     : "Linux non-root: Run `sudo -E java -cp bin FileTransferUI` to enable OS tc netem (or use In-App RDT Fault Injection above).";
+        } else if (OsNetemController.isWindows()) {
+            boolean winAdmin = OsNetemController.isAdminOnWindows();
+            applyClumsyBtn.setEnabled(winAdmin);
+            stopClumsyBtn.setEnabled(winAdmin);
+            applyClumsyBtn.addActionListener(e -> applyOsClumsy());
+            stopClumsyBtn.addActionListener(e -> stopOsClumsy());
+
+            JButton browseClumsyBtn = new JButton("Browse...");
+            browseClumsyBtn.addActionListener(e -> chooseClumsyExe());
+
+            JPanel clumsyRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 0));
+            clumsyRow.add(new JLabel("clumsy.exe:"));
+            clumsyRow.add(clumsyPathField);
+            clumsyRow.add(browseClumsyBtn);
+            clumsyRow.add(applyClumsyBtn);
+            clumsyRow.add(stopClumsyBtn);
+            gbc.gridx = 0; gbc.gridy = 4; gbc.gridwidth = 4; gbc.anchor = GridBagConstraints.WEST;
+            panel.add(clumsyRow, gbc);
+
+            osNote = winAdmin
+                    ? "Windows Admin detected: Clumsy applies to BOTH UDP RDT and OS TCP on the selected port."
+                    : "Windows non-admin: Run terminal as Administrator and select clumsy.exe for OS TCP+UDP injection (or use In-App RDT Fault Injection above).";
         } else {
-            osNote = "Windows has no built-in tc CLI; use Clumsy (WinDivert) for OS TCP+UDP injection, or In-App RDT Fault Injection above.";
+            osNote = "Use In-App RDT Fault Injection above to test RDT under simulated loss/delay/jitter.";
         }
         JLabel noteLabel = new JLabel(osNote);
         noteLabel.setFont(noteLabel.getFont().deriveFont(Font.ITALIC, 11f));
@@ -750,12 +774,43 @@ public class FileTransferUI extends JFrame {
     }
 
     private void cleanupNetemOnExit() {
+        OsNetemController.stopClumsy();
         if (activeNetemIface != null && OsNetemController.isRootOnLinux()) {
             try {
                 OsNetemController.resetNetem(activeNetemIface);
             } catch (Exception ignored) {
             }
         }
+    }
+
+    private void chooseClumsyExe() {
+        JFileChooser chooser = new JFileChooser();
+        if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
+            clumsyPathField.setText(chooser.getSelectedFile().getAbsolutePath());
+        }
+    }
+
+    private void applyOsClumsy() {
+        String exe = clumsyPathField.getText().trim();
+        int port = 9000;
+        try {
+            port = Integer.parseInt(destPortField.getText().trim());
+        } catch (Exception ignored) {
+        }
+        NetworkConditions cond = readConfiguredConditions();
+        try {
+            OsNetemController.applyClumsy(exe, port, cond);
+            appendLog("[OS Clumsy] Launched on port " + port + ": " + cond);
+            setStatus("Clumsy active on port " + port);
+        } catch (Exception ex) {
+            JOptionPane.showMessageDialog(this, "Failed to launch clumsy.exe:\n" + ex.getMessage(), "Clumsy Error", JOptionPane.ERROR_MESSAGE);
+        }
+    }
+
+    private void stopOsClumsy() {
+        OsNetemController.stopClumsy();
+        appendLog("[OS Clumsy] Stopped clumsy.exe.");
+        setStatus("Clumsy stopped");
     }
 
     private void populateNetworkInterfaces() {
