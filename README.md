@@ -7,3 +7,79 @@ We really aren’t trying to directly improve the protocols but rather use them 
 To expound on our actual execution, we plan on writing all of this in Java.
 
 We’ll skip sections piped to the socket to simulate dropped packets, duplicates will be similar but just piping the segment of a file to the socket twice, and we can use the scheduler functionality of the executor service in java to create artificial delays. One big advantage of doing this all on one machine (2 clients same machine) we can simulate all of this and know precisely when each packet is sent, received, delayed, dropped, etc. We can then collate the data we gather about each protocol’s performance (total file transfer time given delays, file integrity post transfer, time spent resending / handling error) and we can then use these metrics to find the strong and weak points of each protocol. We’ll collate and create visuals for our data as part of our project report. Finally, once we’ve collated that data we can determine based on measured metrics when each is best used and apply them on the fly based on network metrics we collect ‘live’ to a simple file transfer client.
+
+---
+
+## How to Build & Run
+
+### Prerequisites
+- **Java 17+** (`javac` and `java` on your `PATH`)
+
+### 1. Compile
+From the repository root:
+
+**Windows (PowerShell):**
+```powershell
+javac -d bin (Get-ChildItem -Path rdt\src\*.java).FullName
+```
+
+**Linux / macOS:**
+```bash
+mkdir -p bin && javac -d bin rdt/src/*.java
+```
+
+---
+
+### 2. Run the GUI Client (`FileTransferUI`)
+Launch the Swing UI on both the sending and receiving machines:
+```bash
+java -cp bin FileTransferUI
+```
+
+- **Receive File tab**: Shows your local / Tailscale IPv4 addresses, lets you pick a listen port (default `9000` for both UDP RDT and TCP diagnostic baseline) and save folder (`received_files/`), and stays listening until you click **Stop**.
+- **Send File tab**: Enter the receiver's IP/hostname (e.g., Tailscale IP or MagicDNS name) and port, browse for a file, choose **AUTO (Adaptive)** or pin a specific protocol, and click **Send File** or **Diagnostic: RDT vs TCP** (runs RDT over UDP followed by regular OS TCP on the same port and prints a side-by-side comparison + CSV line).
+- **Network Emulation tab**:
+  - **In-App UDP Fault Injection**: Works on any OS without admin privileges; injects loss, delay/jitter, duplication, and corruption live on the RDT UDP layer.
+  - **Linux OS-level `tc netem` (affects both UDP RDT and OS TCP)**:
+    ```bash
+    sudo -E env HOME=$HOME java -cp bin FileTransferUI
+    ```
+    *(Or run `FileTransferUI` normally and apply `sudo tc qdisc replace dev tailscale0 root netem delay 50ms 15ms loss 5%` in a separate terminal; reset with `sudo tc qdisc del dev tailscale0 root`.)*
+  - **Windows OS-level Clumsy (affects both UDP RDT and OS TCP)**:
+    Run PowerShell as **Administrator**, download `clumsy.exe` from [github.com/jagt/clumsy/releases](https://github.com/jagt/clumsy/releases), and select it in the **Network Emulation** tab.
+
+---
+
+### 3. Run the CLI Client (`FileTransferClient`)
+On the receiving machine:
+```bash
+java -cp bin FileTransferClient receive 9000 ./received_files
+```
+
+On the sending machine:
+```bash
+# Adaptive mode (AUTO)
+java -cp bin FileTransferClient send <dest-ip-or-host> 9000 path/to/file.zip AUTO
+
+# Or force a specific protocol:
+# STOP_AND_WAIT | GO_BACK_N | SELECTIVE_REPEAT | HYBRID_FEC_SR | NACK_BASED | RBUDP | TCP_LIKE
+java -cp bin FileTransferClient send <dest-ip-or-host> 9000 path/to/file.zip SELECTIVE_REPEAT
+```
+
+---
+
+### 4. Run Simulation Tests & CSV Benchmarks
+```bash
+# Simulated transmission layer validation (delay distribution, loss, mid-stream degradation, corruption)
+java -ea -cp bin SimulationTest
+
+# All 7 RDT protocols across ideal, fixed-delay, jitter, harsh, and asymmetric channels
+java -ea -cp bin RdtProtocolTest
+
+# Adaptive mid-transfer switching, real UDP loopback, and OS TCP baseline tests
+java -ea -cp bin AdaptiveClientTest
+
+# Automated 4-sweep CSV benchmark (outputs benchmark_results.csv)
+java -cp bin BenchmarkRunner benchmark_results.csv 3
+```
+
