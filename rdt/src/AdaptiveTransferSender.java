@@ -150,7 +150,7 @@ public class AdaptiveTransferSender {
             String safeName = fileName.replace(":", "_");
             String fileHeader = "FILE:" + safeName + ":" + totalBytes + ":" + sha256;
             NetworkMetrics metrics = NetworkProber.probeWithControl(
-                    telemetryLayer, nextCtrlSeq--, fileHeader.getBytes(StandardCharsets.UTF_8), 2, 500);
+                    telemetryLayer, nextCtrlSeq--, fileHeader.getBytes(StandardCharsets.UTF_8), 2, 1000);
             log(String.format("[AdaptiveSender] Combined FILE+Probe: %s | Segment size: %s",
                     metrics, RdtUtils.formatBytes(effectiveSegmentBytes)));
             emitProgress(0, totalBytes, null);
