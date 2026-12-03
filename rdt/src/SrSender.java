@@ -56,7 +56,7 @@ public class SrSender implements RdtSender {
         Map<Integer, Integer> retryCounts = new HashMap<>();
 
         boolean congestionControl = windowSize > 16;
-        double cwnd = congestionControl ? 16.0 : windowSize;
+        double cwnd = congestionControl ? Math.min(windowSize, 32.0) : windowSize;
         double ssthresh = windowSize * 0.75;
         int lastFastRetxSeq = -1;
         long lastFastRetxAt = 0;
@@ -114,7 +114,7 @@ public class SrSender implements RdtSender {
                 now = System.currentTimeMillis();
                 if (base < nextToSend && sendTimes.containsKey(base) && acked.size() >= 3) {
                     long baseSentAt = sendTimes.get(base);
-                    long cooldown = Math.max(20, timeoutMs / 2);
+                    long cooldown = Math.max(80, (timeoutMs * 3) / 4);
                     if ((now - baseSentAt) >= cooldown && (lastFastRetxSeq != base || (now - lastFastRetxAt) >= cooldown)) {
                         layer.send(packets.get(base - startSeq));
                         stats.recordRetransmission();
