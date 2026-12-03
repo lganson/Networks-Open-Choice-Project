@@ -45,7 +45,7 @@ public final class ProtocolSelector {
         }
 
         // 4. High jitter / reordering with low-to-moderate loss: Selective Repeat + SACK buffers out-of-order packets cleanly
-        if (jitter >= 5.0) {
+        if (jitter >= 15.0) {
             int window = rtt >= 20.0 ? 512 : 256;
             return new Decision(
                     RdtProtocol.SELECTIVE_REPEAT,
@@ -55,8 +55,8 @@ public final class ProtocolSelector {
             );
         }
 
-        // 5. High RTT, low loss, low jitter: NACK-Based maximizes throughput without per-packet ACK waits
-        if (rtt >= 40.0 && loss < 0.02) {
+        // 5. High RTT, low loss, low-to-normal jitter: NACK-Based maximizes throughput without per-packet ACK waits
+        if (rtt >= 20.0 && loss < 0.02) {
             return new Decision(
                     RdtProtocol.NACK_BASED,
                     512,
@@ -66,7 +66,7 @@ public final class ProtocolSelector {
         }
 
         // 6. Ordered, low-loss, moderate-latency link: Go-Back-N matches SR with O(1) receiver state
-        if (loss < 0.02 && jitter < 5.0 && rtt >= 10.0) {
+        if (loss < 0.02 && jitter < 15.0 && rtt >= 10.0) {
             return new Decision(
                     RdtProtocol.GO_BACK_N,
                     256,
