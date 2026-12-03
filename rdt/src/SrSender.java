@@ -14,18 +14,23 @@ public class SrSender implements RdtSender {
     private final int windowSize;
     private final long timeoutMs;
     private final int maxRetries;
+    private final boolean enableCongestionAndFastRetx;
     private final TransferStats stats = new TransferStats();
     private int nextSeqStart = 0;
 
     public SrSender(TransmissionLayer layer) {
-        this(layer, 8, 100, 100);
+        this(layer, 8, 100, 100, true);
     }
 
     public SrSender(TransmissionLayer layer, int windowSize, long timeoutMs) {
-        this(layer, windowSize, timeoutMs, 100);
+        this(layer, windowSize, timeoutMs, 100, true);
     }
 
     public SrSender(TransmissionLayer layer, int windowSize, long timeoutMs, int maxRetries) {
+        this(layer, windowSize, timeoutMs, maxRetries, true);
+    }
+
+    public SrSender(TransmissionLayer layer, int windowSize, long timeoutMs, int maxRetries, boolean enableCongestionAndFastRetx) {
         if (windowSize < 1) {
             throw new IllegalArgumentException("Window size must be >= 1");
         }
@@ -33,6 +38,7 @@ public class SrSender implements RdtSender {
         this.windowSize = windowSize;
         this.timeoutMs = timeoutMs;
         this.maxRetries = maxRetries;
+        this.enableCongestionAndFastRetx = enableCongestionAndFastRetx;
     }
 
     @Override
@@ -55,7 +61,7 @@ public class SrSender implements RdtSender {
         Map<Integer, Long> sendTimes = new HashMap<>();
         Map<Integer, Integer> retryCounts = new HashMap<>();
 
-        boolean congestionControl = windowSize > 16;
+        boolean congestionControl = enableCongestionAndFastRetx && windowSize > 16;
         double cwnd = congestionControl ? Math.min(windowSize, 64.0) : windowSize;
         double ssthresh = windowSize * 0.75;
         double minCwnd = Math.min(windowSize, 64.0);
@@ -114,7 +120,7 @@ public class SrSender implements RdtSender {
 
                 // 3-SACK Fast Retransmit for stalled head-of-line packet `base`
                 now = System.currentTimeMillis();
-                if (base < nextToSend && sendTimes.containsKey(base) && acked.size() >= 4) {
+                if (enableCongestionAndFastRetx && base < nextToSend && sendTimes.containsKey(base) && acked.size() >= 4) {
                     long baseSentAt = sendTimes.get(base);
                     long cooldown = Math.max(30, timeoutMs / 3);
                     if ((now - baseSentAt) >= cooldown && (lastFastRetxSeq != base || (now - lastFastRetxAt) >= cooldown)) {

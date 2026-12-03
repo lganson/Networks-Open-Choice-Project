@@ -14,23 +14,29 @@ public class SrReceiver implements RdtReceiver {
     private final TransmissionLayer layer;
     private final int windowSize;
     private final long lingerMs;
+    private final boolean enableSackBatching;
     private final TransferStats stats = new TransferStats();
 
     public SrReceiver(TransmissionLayer layer) {
-        this(layer, 8, RdtUtils.DEFAULT_LINGER_MS);
+        this(layer, 8, RdtUtils.DEFAULT_LINGER_MS, true);
     }
 
     public SrReceiver(TransmissionLayer layer, int windowSize) {
-        this(layer, windowSize, RdtUtils.DEFAULT_LINGER_MS);
+        this(layer, windowSize, RdtUtils.DEFAULT_LINGER_MS, true);
     }
 
     public SrReceiver(TransmissionLayer layer, int windowSize, long lingerMs) {
+        this(layer, windowSize, lingerMs, true);
+    }
+
+    public SrReceiver(TransmissionLayer layer, int windowSize, long lingerMs, boolean enableSackBatching) {
         if (windowSize < 1) {
             throw new IllegalArgumentException("Window size must be >= 1");
         }
         this.layer = layer;
         this.windowSize = windowSize;
         this.lingerMs = lingerMs;
+        this.enableSackBatching = enableSackBatching;
     }
 
     @Override
@@ -76,9 +82,9 @@ public class SrReceiver implements RdtReceiver {
                             rcvBase++;
                         }
                         inOrderBurst++;
-                        int batchSize = windowSize >= 256 ? 16 : (windowSize >= 128 ? 8 : ACK_BATCH_SIZE);
+                        int batchSize = !enableSackBatching ? 1 : (windowSize >= 256 ? 16 : (windowSize >= 128 ? 8 : ACK_BATCH_SIZE));
 
-                        if (windowSize < 16 || inOrderBurst >= batchSize) {
+                        if (!enableSackBatching || windowSize < 16 || inOrderBurst >= batchSize) {
                             sendSack(rcvBase, buffer);
                             inOrderBurst = 0;
                         } else {
@@ -129,6 +135,10 @@ public class SrReceiver implements RdtReceiver {
     }
 
     private void sendSack(int rcvBase, Map<Integer, byte[]> buffer) throws Exception {
+        if (!enableSackBatching) {
+            layer.send(Packet.createAck(rcvBase - 1));
+            return;
+        }
         int mask31 = 0;
         for (int i = 0; i < 31; i++) {
             if (buffer.containsKey(rcvBase + 1 + i)) {

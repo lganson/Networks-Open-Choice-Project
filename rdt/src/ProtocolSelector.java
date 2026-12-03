@@ -9,13 +9,18 @@ public final class ProtocolSelector {
     private ProtocolSelector() {}
 
     public static Decision select(NetworkMetrics metrics, int payloadBytes) {
+        return select(metrics, payloadBytes, true);
+    }
+
+    public static Decision select(NetworkMetrics metrics, int payloadBytes, boolean largeWindows) {
         double rtt = metrics.getAvgRttMs();
         double jitter = metrics.getJitterMs();
         double loss = metrics.getLossRate();
         long timeoutMs = metrics.getRecommendedTimeoutMs();
+        int effPayload = RdtUtils.getEffectiveMaxPayloadSize();
 
         // 1. Very small transfer on clean low-latency link: Stop-and-Wait avoids setup/windowing overhead
-        if (payloadBytes <= Packet.MAX_PAYLOAD_SIZE * 2 && rtt < 15.0 && loss < 0.02) {
+        if (payloadBytes <= effPayload * 2 && rtt < 15.0 && loss < 0.02) {
             return new Decision(
                     RdtProtocol.STOP_AND_WAIT,
                     1,
@@ -28,7 +33,7 @@ public final class ProtocolSelector {
         if (loss >= 0.12) {
             return new Decision(
                     RdtProtocol.RBUDP,
-                    256,
+                    largeWindows ? 256 : 16,
                     timeoutMs,
                     String.format("high loss (%.1f%%) -> RBUDP bulk missing-list rounds", loss * 100)
             );
@@ -38,7 +43,7 @@ public final class ProtocolSelector {
         if (loss >= 0.02 && rtt >= 15.0) {
             return new Decision(
                     RdtProtocol.HYBRID_FEC_SR,
-                    128,
+                    largeWindows ? 128 : 8,
                     timeoutMs,
                     String.format("moderate loss (%.1f%%) & RTT %.1fms -> Hybrid FEC+SR recovers single drops in 0 RTT", loss * 100, rtt)
             );
@@ -48,7 +53,7 @@ public final class ProtocolSelector {
         if (rtt >= 20.0 && loss < 0.02 && jitter < 30.0) {
             return new Decision(
                     RdtProtocol.NACK_BASED,
-                    512,
+                    largeWindows ? 512 : 16,
                     timeoutMs,
                     String.format("high RTT (%.1fms) & clean link -> NACK-Based avoids ACK-window stalls", rtt)
             );
@@ -56,7 +61,7 @@ public final class ProtocolSelector {
 
         // 5. High jitter / reordering with low-to-moderate loss: Selective Repeat + SACK buffers out-of-order packets cleanly
         if (jitter >= 15.0) {
-            int window = rtt >= 20.0 ? 512 : 256;
+            int window = largeWindows ? (rtt >= 20.0 ? 512 : 256) : 8;
             return new Decision(
                     RdtProtocol.SELECTIVE_REPEAT,
                     window,
@@ -69,7 +74,7 @@ public final class ProtocolSelector {
         if (loss < 0.02 && jitter < 4.0 && rtt >= 10.0) {
             return new Decision(
                     RdtProtocol.GO_BACK_N,
-                    256,
+                    largeWindows ? 256 : 8,
                     timeoutMs,
                     String.format("low-jitter ordered link (rtt=%.1fms, loss=%.1f%%) -> Go-Back-N", rtt, loss * 100)
             );
@@ -78,7 +83,7 @@ public final class ProtocolSelector {
         // Default fallback: Selective Repeat (SACK) is the safest general-purpose pipelined protocol
         return new Decision(
                 RdtProtocol.SELECTIVE_REPEAT,
-                256,
+                largeWindows ? 256 : 8,
                 timeoutMs,
                 "balanced general-purpose link -> Selective Repeat (SACK)"
         );

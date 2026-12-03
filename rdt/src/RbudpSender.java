@@ -12,22 +12,28 @@ public class RbudpSender implements RdtSender {
     private final long timeoutMs;
     private final long paceDelayMs;
     private final int maxRounds;
+    private final boolean enableSubBatching;
     private final TransferStats stats = new TransferStats();
     private int nextSeqStart = 0;
 
     public RbudpSender(TransmissionLayer layer) {
-        this(layer, 100, 0, 100);
+        this(layer, 100, 0, 100, true);
     }
 
     public RbudpSender(TransmissionLayer layer, long timeoutMs) {
-        this(layer, timeoutMs, 0, 100);
+        this(layer, timeoutMs, 0, 100, true);
     }
 
     public RbudpSender(TransmissionLayer layer, long timeoutMs, long paceDelayMs, int maxRounds) {
+        this(layer, timeoutMs, paceDelayMs, maxRounds, true);
+    }
+
+    public RbudpSender(TransmissionLayer layer, long timeoutMs, long paceDelayMs, int maxRounds, boolean enableSubBatching) {
         this.layer = layer;
         this.timeoutMs = timeoutMs;
         this.paceDelayMs = Math.max(0, paceDelayMs);
         this.maxRounds = maxRounds;
+        this.enableSubBatching = enableSubBatching;
     }
 
     @Override
@@ -44,8 +50,8 @@ public class RbudpSender implements RdtSender {
         int endSeq = startSeq + packets.size();
         nextSeqStart = endSeq;
 
-        // Blast in bounded sub-batches (<= 512 packets) so large segments don't overflow router/tunnel queues
-        final int subBatchSize = 512;
+        // Blast in bounded sub-batches (<= 512 packets) when enabled, or full segment otherwise
+        final int subBatchSize = enableSubBatching ? 512 : packets.size();
         for (int batchOffset = 0; batchOffset < packets.size(); batchOffset += subBatchSize) {
             int batchEndOffset = Math.min(packets.size(), batchOffset + subBatchSize);
             int batchStartSeq = startSeq + batchOffset;
