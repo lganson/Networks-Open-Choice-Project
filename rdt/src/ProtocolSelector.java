@@ -44,7 +44,17 @@ public final class ProtocolSelector {
             );
         }
 
-        // 4. High jitter / reordering with low-to-moderate loss: Selective Repeat + SACK buffers out-of-order packets cleanly
+        // 4. Clean high-RTT link (even with moderate Wi-Fi jitter): NACK-Based avoids half-duplex ACK contention
+        if (rtt >= 20.0 && loss < 0.02 && jitter < 30.0) {
+            return new Decision(
+                    RdtProtocol.NACK_BASED,
+                    512,
+                    timeoutMs,
+                    String.format("high RTT (%.1fms) & clean link -> NACK-Based avoids ACK-window stalls", rtt)
+            );
+        }
+
+        // 5. High jitter / reordering with low-to-moderate loss: Selective Repeat + SACK buffers out-of-order packets cleanly
         if (jitter >= 15.0) {
             int window = rtt >= 20.0 ? 512 : 256;
             return new Decision(
@@ -52,16 +62,6 @@ public final class ProtocolSelector {
                     window,
                     timeoutMs,
                     String.format("elevated jitter (%.1fms) -> Selective Repeat (SACK) prevents GBN reordering collapse", jitter)
-            );
-        }
-
-        // 5. High RTT, low loss, low-to-normal jitter: NACK-Based maximizes throughput without per-packet ACK waits
-        if (rtt >= 20.0 && loss < 0.02) {
-            return new Decision(
-                    RdtProtocol.NACK_BASED,
-                    512,
-                    timeoutMs,
-                    String.format("high RTT (%.1fms) & clean link -> NACK-Based avoids ACK-window stalls", rtt)
             );
         }
 
