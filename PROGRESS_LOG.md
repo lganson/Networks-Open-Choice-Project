@@ -68,10 +68,10 @@ We have implemented the core simulation framework, seven reliable data transfer 
 
 
 ## ARDT Client Screenshots
-![Send File UI.png](Mid%20Project%20Images%2FSend%20File%20UI.png)
-![Receive File UI.png](Mid%20Project%20Images%2FReceive%20File%20UI.png)
-![Network Emulation UI.png](Mid%20Project%20Images%2FNetwork%20Emulation%20UI.png)
-![Optimizations UI.png](Mid%20Project%20Images%2FOptimizations%20UI.png)
+![Network Emulation UI.png](mid_project%2FNetwork%20Emulation%20UI.png)
+![Optimizations UI.png](mid_project%2FOptimizations%20UI.png)
+![Receive File UI.png](mid_project%2FReceive%20File%20UI.png)
+![Send File UI.png](mid_project%2FSend%20File%20UI.png)
 
 ## ARDT Logs (From beating windows TCP)
 ```
