@@ -4,18 +4,23 @@ import core.*;
 import transport.*;
 import adaptive.*;
 
+import java.io.IOException;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 
 /**
  * CLI File Transfer Client for transferring files over UDP (e.g., localhost, LAN, or Tailscale)
  * using either live adaptive protocol switching (AUTO) or a manually pinned RDT protocol.
  *
  * Usage:
- *   Receiver: java -cp bin FileTransferClient receive <listenPort> <outputDir>
- *   Sender:   java -cp bin FileTransferClient send <destHost> <destPort> <filePath> [AUTO|STOP_AND_WAIT|GO_BACK_N|SELECTIVE_REPEAT|HYBRID_FEC_SR|NACK_BASED|RBUDP|TCP_LIKE] [segmentKB]
+ *   Receiver (single): java -cp bin app.FileTransferClient receive <listenPort> <outputDir>
+ *   Receiver (loop):   java -cp bin app.FileTransferClient serve <listenPort> <outputDir>
+ *   Sender:            java -cp bin app.FileTransferClient send <destHost> <destPort> <filePath> [AUTO|STOP_AND_WAIT|GO_BACK_N|SELECTIVE_REPEAT|HYBRID_FEC_SR|NACK_BASED|RBUDP|TCP_LIKE] [segmentKB]
  */
 public class FileTransferClient {
 
@@ -28,6 +33,7 @@ public class FileTransferClient {
         String mode = args[0].toLowerCase();
         switch (mode) {
             case "receive" -> runReceiver(args);
+            case "serve" -> runServerLoop(args);
             case "send" -> runSender(args);
             default -> {
                 System.err.println("Unknown mode: " + mode);
@@ -122,10 +128,58 @@ public class FileTransferClient {
         }
     }
 
+    private static void runServerLoop(String[] args) throws Exception {
+        if (args.length < 3) {
+            printUsage();
+            return;
+        }
+        int listenPort = Integer.parseInt(args[1]);
+        Path outputDir = Paths.get(args[2]);
+        Files.createDirectories(outputDir);
+
+        System.out.printf("Serving continuous UDP RDT + OS TCP on port %d (output dir: %s)...%n",
+                listenPort, outputDir.toAbsolutePath());
+        System.out.println("Press Ctrl+C to stop.");
+
+        Thread tcpThread = new Thread(() -> {
+            try (ServerSocket serverSocket = new ServerSocket(listenPort)) {
+                while (!Thread.currentThread().isInterrupted()) {
+                    Socket client = serverSocket.accept();
+                    try {
+                        TcpBaselineTransfer.Result res = TcpBaselineTransfer.receiveSingle(
+                                client, outputDir, null, System.out::println);
+                        System.out.printf("[TCP Baseline] Saved '%s' (%d bytes) in %d ms (%.2f KB/s) | SHA-256: %s%n",
+                                res.fileName(), res.totalBytes(), res.durationMs(), res.throughputKBps(),
+                                res.integrityPassed() ? "PASS" : "FAIL");
+                    } catch (Exception ex) {
+                        System.err.println("[TCP ERROR] " + ex.getMessage());
+                    }
+                }
+            } catch (IOException ex) {
+                System.err.println("[TCP Listener Error] " + ex.getMessage());
+            }
+        }, "cli-tcp-serve");
+        tcpThread.setDaemon(true);
+        tcpThread.start();
+
+        try (NetworkTransmissionLayer layer = new NetworkTransmissionLayer(listenPort)) {
+            while (!Thread.currentThread().isInterrupted()) {
+                layer.resetPeer();
+                AdaptiveTransferReceiver receiver = new AdaptiveTransferReceiver(layer, 40, false, System.out::println);
+                AdaptiveTransferReceiver.Result result = receiver.receiveToDirectory(outputDir);
+                System.out.printf("[RDT Complete] '%s' (%d bytes) in %d ms (%.2f KB/s) | Segments: %d | Protocols: %s | SHA-256: %s%n",
+                        result.fileName(), result.totalBytes(), result.durationMs(), result.throughputKBps(),
+                        result.segmentProtocols().size(), new LinkedHashSet<>(result.segmentProtocols()),
+                        result.integrityPassed() ? "PASS" : "FAIL");
+            }
+        }
+    }
+
     private static void printUsage() {
         System.out.println("Usage:");
-        System.out.println("  Receive: java -cp bin FileTransferClient receive <listenPort> <outputDir>");
-        System.out.println("  Send:    java -cp bin FileTransferClient send <destHost> <destPort> <filePath> [AUTO|<protocol>] [segmentKB]");
+        System.out.println("  Receive (single): java -cp bin app.FileTransferClient receive <listenPort> <outputDir>");
+        System.out.println("  Receive (loop):   java -cp bin app.FileTransferClient serve <listenPort> <outputDir>");
+        System.out.println("  Send:             java -cp bin app.FileTransferClient send <destHost> <destPort> <filePath> [AUTO|<protocol>] [segmentKB]");
         System.out.println("  Protocols: AUTO, " + Arrays.toString(RdtProtocol.values()));
     }
 
