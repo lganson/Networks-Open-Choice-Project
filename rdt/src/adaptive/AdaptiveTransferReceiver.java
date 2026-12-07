@@ -166,12 +166,36 @@ public class AdaptiveTransferReceiver {
                 int ctrlSeq = pkt.getSeqNum();
                 controlLayer.send(Packet.createAck(ctrlSeq));
 
+                String cmd = new String(pkt.getPayload(), StandardCharsets.UTF_8);
+                boolean isNewTransferAfterAbort = cmd.startsWith("FILE:") && !protocolsUsed.isEmpty();
+
                 // Duplicate control SYN (e.g., previous ACK was dropped): already handled
-                if (!handledCtrlSeqs.add(ctrlSeq)) {
+                if (!isNewTransferAfterAbort && !handledCtrlSeqs.add(ctrlSeq)) {
                     continue;
                 }
 
-                String cmd = new String(pkt.getPayload(), StandardCharsets.UTF_8);
+                if (isNewTransferAfterAbort) {
+                    log("[AdaptiveReceiver] Previous transfer aborted between segments; resetting for new transfer.");
+                    if (fileOut != null) {
+                        try {
+                            fileOut.close();
+                        } catch (Exception ignored) {
+                        }
+                        fileOut = null;
+                    }
+                    if (memoryOut != null) {
+                        memoryOut.reset();
+                    }
+                    shaDigest.reset();
+                    handledCtrlSeqs.clear();
+                    handledCtrlSeqs.add(ctrlSeq);
+                    protocolsUsed.clear();
+                    completedSegmentBytes = 0;
+                    savedFile = null;
+                    lastProtocol = null;
+                    activeProtocol = null;
+                }
+
                 if (cmd.startsWith("FILE:")) {
                     transferStartMs = System.currentTimeMillis();
                     String[] parts = cmd.split(":", 4);
@@ -205,7 +229,35 @@ public class AdaptiveTransferReceiver {
                     RdtReceiver receiver = RdtFactory.createReceiver(protocol, controlLayer, windowSize, segmentLingerMs, enableSackBatching);
                     activeProtocol = protocol;
                     activeSegmentStats = receiver.getStats();
-                    byte[] segmentBytes = receiver.receiveData();
+                    byte[] segmentBytes;
+                    try {
+                        segmentBytes = receiver.receiveData();
+                    } catch (NewTransferInterruptException abortEx) {
+                        activeSegmentStats = null;
+                        controlLayer.setInSegment(false);
+                        log("[AdaptiveReceiver] Previous transfer aborted mid-segment; resetting for new transfer.");
+                        if (fileOut != null) {
+                            try {
+                                fileOut.close();
+                            } catch (Exception ignored) {
+                            }
+                            fileOut = null;
+                        }
+                        if (memoryOut != null) {
+                            memoryOut.reset();
+                        }
+                        shaDigest.reset();
+                        handledCtrlSeqs.clear();
+                        protocolsUsed.clear();
+                        completedSegmentBytes = 0;
+                        expectedTotalBytes = 0;
+                        expectedSha256 = "";
+                        fileName = "received.bin";
+                        savedFile = null;
+                        lastProtocol = null;
+                        activeProtocol = null;
+                        continue;
+                    }
                     activeSegmentStats = null;
                     controlLayer.setInSegment(false);
 
@@ -330,6 +382,11 @@ public class AdaptiveTransferReceiver {
                         delegate.send(Packet.createAck(activeCtrlSeq));
                         continue;
                     }
+                    String ctrlPayload = new String(pkt.getPayload(), StandardCharsets.UTF_8);
+                    if (ctrlPayload.startsWith("FILE:")) {
+                        deferredControlPacket = pkt;
+                        throw new NewTransferInterruptException();
+                    }
                     if (pkt.getSeqNum() < activeCtrlSeq) {
                         // Next control command arrived while receiver was finishing FIN linger
                         deferredControlPacket = pkt;
@@ -349,5 +406,8 @@ public class AdaptiveTransferReceiver {
         public void close() {
             delegate.close();
         }
+    }
+
+    private static final class NewTransferInterruptException extends RuntimeException {
     }
 }
