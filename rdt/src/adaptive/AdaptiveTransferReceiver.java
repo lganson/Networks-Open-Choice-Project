@@ -109,6 +109,7 @@ public class AdaptiveTransferReceiver {
         List<RdtProtocol> protocolsUsed = new ArrayList<>();
         Set<Integer> handledCtrlSeqs = new HashSet<>();
         RdtProtocol lastProtocol = null;
+        String activeFileCmd = null;
         long transferStartMs = 0L;
 
         completedSegmentBytes = 0;
@@ -146,9 +147,9 @@ public class AdaptiveTransferReceiver {
                     continue;
                 }
 
-                // Echo any live network probe immediately
+                // Echo any live network probe immediately (replying to the probe's actual sender)
                 if (NetworkProber.isProbePacket(pkt)) {
-                    controlLayer.send(Packet.createAck(pkt.getSeqNum()));
+                    controlLayer.replyToLastSender(Packet.createAck(pkt.getSeqNum()));
                     continue;
                 }
 
@@ -164,10 +165,18 @@ public class AdaptiveTransferReceiver {
                 }
 
                 int ctrlSeq = pkt.getSeqNum();
-                controlLayer.send(Packet.createAck(ctrlSeq));
-
                 String cmd = new String(pkt.getPayload(), StandardCharsets.UTF_8);
-                boolean isNewTransferAfterAbort = cmd.startsWith("FILE:") && !protocolsUsed.isEmpty();
+                boolean isFileCmd = cmd.startsWith("FILE:");
+                boolean isNewTransferAfterAbort = isFileCmd && (
+                        !protocolsUsed.isEmpty()
+                        || (activeFileCmd != null && (!activeFileCmd.equals(cmd) || controlLayer.isLastPacketFromDifferentPeer()))
+                );
+
+                if (isFileCmd && (isNewTransferAfterAbort || activeFileCmd == null)) {
+                    controlLayer.adoptLastPeer();
+                }
+
+                controlLayer.send(Packet.createAck(ctrlSeq));
 
                 // Duplicate control SYN (e.g., previous ACK was dropped): already handled
                 if (!isNewTransferAfterAbort && !handledCtrlSeqs.add(ctrlSeq)) {
@@ -194,9 +203,11 @@ public class AdaptiveTransferReceiver {
                     savedFile = null;
                     lastProtocol = null;
                     activeProtocol = null;
+                    activeFileCmd = null;
                 }
 
-                if (cmd.startsWith("FILE:")) {
+                if (isFileCmd) {
+                    activeFileCmd = cmd;
                     transferStartMs = System.currentTimeMillis();
                     String[] parts = cmd.split(":", 4);
                     fileName = parts[1];
@@ -256,6 +267,7 @@ public class AdaptiveTransferReceiver {
                         savedFile = null;
                         lastProtocol = null;
                         activeProtocol = null;
+                        activeFileCmd = null;
                         continue;
                     }
                     activeSegmentStats = null;
@@ -343,6 +355,21 @@ public class AdaptiveTransferReceiver {
         }
 
         @Override
+        public void adoptLastPeer() {
+            delegate.adoptLastPeer();
+        }
+
+        @Override
+        public boolean isLastPacketFromDifferentPeer() {
+            return delegate.isLastPacketFromDifferentPeer();
+        }
+
+        @Override
+        public void replyToLastSender(Packet packet) throws Exception {
+            delegate.replyToLastSender(packet);
+        }
+
+        @Override
         public void send(Packet packet) throws Exception {
             delegate.send(packet);
         }
@@ -375,7 +402,7 @@ public class AdaptiveTransferReceiver {
 
                 if (pkt.isValid() && pkt.getType() == Packet.Type.SYN && pkt.getSeqNum() < 0) {
                     if (NetworkProber.isProbePacket(pkt)) {
-                        delegate.send(Packet.createAck(pkt.getSeqNum()));
+                        delegate.replyToLastSender(Packet.createAck(pkt.getSeqNum()));
                         continue;
                     }
                     if (pkt.getSeqNum() == activeCtrlSeq) {
@@ -384,6 +411,7 @@ public class AdaptiveTransferReceiver {
                     }
                     String ctrlPayload = new String(pkt.getPayload(), StandardCharsets.UTF_8);
                     if (ctrlPayload.startsWith("FILE:")) {
+                        delegate.adoptLastPeer();
                         deferredControlPacket = pkt;
                         throw new NewTransferInterruptException();
                     }
