@@ -299,7 +299,7 @@ public class AdaptiveTransferSender {
     private void sendControlAndWaitAck(int ctrlSeq, String command, long timeoutMs) throws Exception {
         Packet syn = Packet.createSyn(ctrlSeq, command.getBytes(StandardCharsets.UTF_8));
         TransferStats dummyStats = new TransferStats();
-        RdtUtils.sendReliablyStopAndWait(telemetryLayer, syn, Math.max(100, timeoutMs), 25, dummyStats);
+        RdtUtils.sendReliablyStopAndWait(telemetryLayer, syn, Math.max(300, timeoutMs), RdtUtils.DEFAULT_MAX_CONTROL_RETRIES, dummyStats);
     }
 
     private static String sha256Hex(byte[] data) throws Exception {

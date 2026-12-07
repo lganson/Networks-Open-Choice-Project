@@ -81,7 +81,7 @@ public final class NetworkProber {
 
         // If the control packet's ACK was lost, retry it reliably before proceeding
         if (!ctrlAcked) {
-            RdtUtils.sendReliablyStopAndWait(layer, ctrlPkt, Math.max(150, timeoutMs), 25, new TransferStats());
+            RdtUtils.sendReliablyStopAndWait(layer, ctrlPkt, Math.max(300, timeoutMs), RdtUtils.DEFAULT_MAX_CONTROL_RETRIES, new TransferStats());
         }
 
         double lossRate = 1.0 - ((double) rttSamples.size() / totalExpected);

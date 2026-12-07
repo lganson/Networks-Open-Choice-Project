@@ -11,6 +11,7 @@ import java.util.List;
  */
 public final class RdtUtils {
     public static final int DEFAULT_MAX_FIN_RETRIES = 15;
+    public static final int DEFAULT_MAX_CONTROL_RETRIES = 100;
     public static final long DEFAULT_LINGER_MS = 120;
     private static final ThreadLocal<Integer> THREAD_PAYLOAD_SIZE = new ThreadLocal<>();
 
