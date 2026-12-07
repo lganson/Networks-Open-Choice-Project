@@ -19,10 +19,15 @@ import java.util.concurrent.TimeUnit;
 public class NetworkTransmissionLayer implements TransmissionLayer {
     private static final Packet POISON_PILL = Packet.createFin(-999_999);
 
+    private record ReceivedDatagram(Packet packet, InetAddress address, int port) {}
+
     private final DatagramSocket socket;
+    private final boolean listenerMode;
     private volatile InetAddress destinationAddress;
     private volatile int destinationPort;
-    private final BlockingQueue<Packet> incomingQueue = new LinkedBlockingQueue<>();
+    private volatile InetAddress lastDeliveredAddress;
+    private volatile int lastDeliveredPort = -1;
+    private final BlockingQueue<ReceivedDatagram> incomingQueue = new LinkedBlockingQueue<>();
     private final Thread readerThread;
     private volatile boolean closed = false;
 
@@ -43,6 +48,7 @@ public class NetworkTransmissionLayer implements TransmissionLayer {
     public NetworkTransmissionLayer(DatagramSocket socket, InetAddress destinationAddress, int destinationPort) {
         this.socket = socket;
         configureSocketBuffers(this.socket);
+        this.listenerMode = (destinationAddress == null);
         this.destinationAddress = destinationAddress;
         this.destinationPort = destinationPort;
         this.readerThread = new Thread(this::readLoop, "udp-reader-" + socket.getLocalPort());
@@ -73,7 +79,7 @@ public class NetworkTransmissionLayer implements TransmissionLayer {
                 }
 
                 Packet pkt = Packet.fromBytes(datagram.getData(), datagram.getLength());
-                incomingQueue.offer(pkt);
+                incomingQueue.offer(new ReceivedDatagram(pkt, datagram.getAddress(), datagram.getPort()));
             } catch (IllegalArgumentException | BufferUnderflowException e) {
                 // Malformed/truncated datagram: ignore and continue reading
             } catch (IOException e) {
@@ -84,7 +90,7 @@ public class NetworkTransmissionLayer implements TransmissionLayer {
                 break;
             }
         }
-        incomingQueue.offer(POISON_PILL);
+        incomingQueue.offer(new ReceivedDatagram(POISON_PILL, null, -1));
     }
 
     @Override
@@ -102,19 +108,73 @@ public class NetworkTransmissionLayer implements TransmissionLayer {
         if (closed && incomingQueue.isEmpty()) {
             return null;
         }
-        Packet pkt = (timeoutMs <= 0)
+        ReceivedDatagram item = (timeoutMs <= 0)
                 ? incomingQueue.take()
                 : incomingQueue.poll(timeoutMs, TimeUnit.MILLISECONDS);
-        if (pkt == POISON_PILL) {
+        if (item == null || item.packet() == POISON_PILL) {
             return null;
         }
-        return pkt;
+        if (item.address() != null) {
+            lastDeliveredAddress = item.address();
+            lastDeliveredPort = item.port();
+        }
+        return item.packet();
     }
 
     @Override
     public Packet pollNow() {
-        Packet pkt = incomingQueue.poll();
-        return pkt == POISON_PILL ? null : pkt;
+        ReceivedDatagram item = incomingQueue.poll();
+        if (item == null || item.packet() == POISON_PILL) {
+            return null;
+        }
+        if (item.address() != null) {
+            lastDeliveredAddress = item.address();
+            lastDeliveredPort = item.port();
+        }
+        return item.packet();
+    }
+
+    @Override
+    public void adoptLastPeer() {
+        if (!listenerMode) {
+            return;
+        }
+        InetAddress addr = lastDeliveredAddress;
+        int port = lastDeliveredPort;
+        if (addr == null || port < 0) {
+            return;
+        }
+        boolean peerChanged = !addr.equals(destinationAddress) || port != destinationPort;
+        this.destinationAddress = addr;
+        this.destinationPort = port;
+        if (peerChanged) {
+            // Purge any stale packets from the previous dead peer so they cannot corrupt the new transfer
+            incomingQueue.removeIf(item ->
+                    item.packet() != POISON_PILL
+                            && item.address() != null
+                            && (!addr.equals(item.address()) || port != item.port()));
+        }
+    }
+
+    @Override
+    public boolean isLastPacketFromDifferentPeer() {
+        if (!listenerMode || destinationAddress == null || lastDeliveredAddress == null || lastDeliveredPort < 0) {
+            return false;
+        }
+        return !destinationAddress.equals(lastDeliveredAddress) || destinationPort != lastDeliveredPort;
+    }
+
+    @Override
+    public void replyToLastSender(Packet packet) throws IOException {
+        InetAddress addr = lastDeliveredAddress;
+        int port = lastDeliveredPort;
+        if (listenerMode && addr != null && port >= 0) {
+            byte[] bytes = packet.toBytes();
+            DatagramPacket datagram = new DatagramPacket(bytes, bytes.length, addr, port);
+            socket.send(datagram);
+            return;
+        }
+        send(packet);
     }
 
     public InetAddress getDestinationAddress() {
@@ -128,6 +188,8 @@ public class NetworkTransmissionLayer implements TransmissionLayer {
     public void resetPeer() {
         this.destinationAddress = null;
         this.destinationPort = -1;
+        this.lastDeliveredAddress = null;
+        this.lastDeliveredPort = -1;
         this.incomingQueue.clear();
     }
 
@@ -137,6 +199,6 @@ public class NetworkTransmissionLayer implements TransmissionLayer {
         if (socket != null && !socket.isClosed()) {
             socket.close();
         }
-        incomingQueue.offer(POISON_PILL);
+        incomingQueue.offer(new ReceivedDatagram(POISON_PILL, null, -1));
     }
 }

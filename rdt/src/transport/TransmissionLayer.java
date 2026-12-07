@@ -26,6 +26,30 @@ public interface TransmissionLayer extends AutoCloseable {
     }
 
     /**
+     * Switches the active destination peer to the sender of the most recently delivered packet
+     * and discards any stale queued packets from other peers (used when a listener recovers
+     * from an aborted transfer and accepts a new client).
+     */
+    default void adoptLastPeer() {
+    }
+
+    /**
+     * Returns true if the most recently delivered packet came from a different address/port
+     * than the currently pinned peer.
+     */
+    default boolean isLastPacketFromDifferentPeer() {
+        return false;
+    }
+
+    /**
+     * Sends a packet directly to the sender of the most recently delivered packet,
+     * falling back to {@link #send(Packet)} if peer tracking is not applicable.
+     */
+    default void replyToLastSender(Packet packet) throws Exception {
+        send(packet);
+    }
+
+    /**
      * Closes the transmission layer, stopping background schedulers or closing sockets.
      */
     void close();
